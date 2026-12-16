@@ -1082,7 +1082,9 @@ final class CameraStore {
         pendingStartCameraIDs.remove(camera.id)
         pendingManualPairCameraIDs.remove(camera.id)
         sleepingDJICameraIDs.remove(camera.id)
-        if camera.connectionState == .connected || camera.connectionState == .connecting {
+        // A saved remote can still have an outstanding connection request
+        // while disconnected. Forgetting it must also cancel that request.
+        if camera.usesInsta360GPSRemote || camera.connectionState == .connected || camera.connectionState == .connecting {
             disconnect(camera)
         }
         userDisconnectedCameraIDs.remove(camera.id)

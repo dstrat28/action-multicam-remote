@@ -6,6 +6,7 @@ enum Insta360RemoteServiceRegression {
     private static let companionUUID = CBUUID(string: "0000D0FF-3C17-D293-8E48-14FE2E4DA212")
 
     static func main() {
+        checkSubscriptionLifecycle()
         checkGoUltra()
         let remote = Insta360RemoteService()
         let cameraID = UUID()
@@ -153,6 +154,49 @@ enum Insta360RemoteServiceRegression {
         print("Insta360 remote service regressions passed: GO Ultra routing and idle traffic, atomic ATT batches, X3 companion profile/publication, reads, CE82 readiness and unicast backpressure (CoreBluetooth double).")
     }
 
+    private static func checkSubscriptionLifecycle() {
+        let remote = Insta360RemoteService()
+        let id = UUID(), name = "GO Ultra ABC123"
+        let peer = CBCentral(identifier: id)
+        var connections = 0
+        remote.onEvent = { if case .cameraConnected = $0 { connections += 1 } }
+        remote.requestConnection(cameraID: id, cameraName: name)
+        let manager = CBPeripheralManager.instances.last!
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        remote.peripheralManager(manager, didReceiveWrite: [
+            CBATTRequest(central: peer, characteristic: write, offset: 0, value: timer)
+        ])
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped,
+            "A recording timer before subscription must block a second Start toggle")
+        precondition(remote.send(.stopRecording, to: id, cameraName: name).status == .sent)
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped,
+            "A duplicate subscription must not reset the Stop cooldown")
+        remote.release(cameraID: id)
+        precondition(connections == 1, "Duplicate callbacks must not create new command sessions")
+        remote.reconcileKnownSessions()
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+        remote.peripheralManager(manager, didReceiveWrite: [
+            CBATTRequest(central: peer, characteristic: write, offset: 0, value: serial)
+        ])
+        precondition(connections == 1, "Only the user can reactivate a released subscription")
+        precondition(remote.resolveConnectionTimeout(cameraID: id) == .waitingForCamera)
+        precondition(remote.wake(cameraID: id, cameraName: name))
+        precondition(connections == 2, "Explicit reconnect must reuse the still-subscribed peer")
+        precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped,
+            "Reusing the same physical subscription must preserve the cooldown")
+        remote.peripheralManager(manager, central: peer, didUnsubscribeFrom: notify)
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        precondition(remote.send(.startRecording, to: id, cameraName: name).status == .sent)
+        precondition(manager.updates.map(\.data) == Array(repeating: Insta360RemoteProtocol.shutterCommand, count: 2))
+    }
+
     private static func checkGoUltra() {
         let noFix = Insta360RemoteProtocol.noFixPacket(at: Date(timeIntervalSince1970: 0))
         let expected = Data([0xfc, 0xef, 0xfe, 0x83, 0, 49]) +
@@ -181,6 +225,8 @@ enum Insta360RemoteServiceRegression {
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         let start = remote.send(.startRecording, to: go, cameraName: name)
         precondition(start.status == .queued)
+        remote.peripheralManager(manager, central: alias, didSubscribeTo: notify)
+        precondition(completions.isEmpty, "A duplicate subscription must not discard a queued shutter")
         manager.acceptsUpdates = true
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         precondition(manager.updates.isEmpty, "Idle traffic must not jump a queued shutter")

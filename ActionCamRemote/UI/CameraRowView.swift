@@ -279,6 +279,7 @@ struct CameraRowView: View {
                                 presets: selectableGoProPresets,
                                 activePresetID: camera.activeGoProPresetID,
                                 selectedMode: displayedCaptureMode,
+                                modeTitle: captureModeTitle(for: displayedCaptureMode),
                                 isEnabled: camera.canSwitchCaptureMode
                             ),
                             onSelectMode: { mode in
@@ -317,6 +318,11 @@ struct CameraRowView: View {
         }
     }
 
+    private func captureModeTitle(for mode: CaptureMode?) -> String {
+        if camera.pendingSDKMode != nil { return "Switching…" }
+        return activeGoProPreset?.name ?? mode?.displayName(for: camera.model) ?? "Choose Mode"
+    }
+
     private func captureModeLabel(
         for mode: CaptureMode? = nil,
         showsChevron: Bool
@@ -328,8 +334,7 @@ struct CameraRowView: View {
                 .foregroundStyle(Color.acrAvailable)
                 .accessibilityHidden(showsChevron)
 
-            Text(camera.pendingSDKMode != nil ? "Switching…" :
-                    (activeGoProPreset?.name ?? resolvedMode?.displayName(for: camera.model) ?? "Choose Mode"))
+            Text(captureModeTitle(for: resolvedMode))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.acrInk)
                 .lineLimit(1)
@@ -655,6 +660,7 @@ private struct CameraCaptureModeMenu: UIViewRepresentable {
         let presets: [GoProPreset]
         let activePresetID: UInt32?
         let selectedMode: CaptureMode?
+        let modeTitle: String
         let isEnabled: Bool
     }
 
@@ -678,6 +684,7 @@ private struct CameraCaptureModeMenu: UIViewRepresentable {
         coordinator.onSelectPreset = onSelectPreset
         button.isEnabled = configuration.isEnabled
         button.accessibilityLabel = "Capture mode for \(configuration.displayName)"
+        button.accessibilityValue = configuration.modeTitle
         button.accessibilityHint = "Changes the capture mode or camera preset"
 
         guard coordinator.configuration != configuration else { return }

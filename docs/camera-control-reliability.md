@@ -120,7 +120,13 @@ explicit capture commands verified against published examples. Other models use
 GPS Remote emulation. GPS Remote button sequences start at zero per connection,
 advance by two, wrap at 256, and advance only after CoreBluetooth accepts a
 notification. A backpressured command therefore retains the correct sequence.
-Counters are separate for every camera and reset when its session is replaced.
+Counters are separate for every camera and reset when its physical subscription
+ends. Fresh timer feedback received before the command channel opens still
+counts. Repeated subscription callbacks preserve pending commands and cooldowns.
+Disconnect stops idle traffic, discards queued buttons and keeps the camera
+disconnected when Multicam returns to the foreground. If the physical link
+is still open, Connect reuses it and preserves the counter and cooldown.
+Removing a saved camera cancels its outstanding remote request even when offline.
 After a shutter press, further shutter commands wait for feedback. A trailing recording timer does not reopen Stop during that window: a second Stop toggle could restart recording. Silence returns the state to unknown rather than claiming the camera stopped.
 
 The Stop feedback cooldown lasts five seconds. Trailing timers do not extend it

@@ -174,6 +174,19 @@ enum CameraStoreRecordingWorkRegression {
         precondition(commands.photos == 0 && commands.starts == 0)
         store.disconnect(camera(one.id))
         store.disconnect(camera(go.id))
+        store.resumeCameraConnections()
+        await Task.yield()
+        precondition(!camera(go.id).isConnected)
+        store.connectAvailableCamera(camera(go.id))
+        await waitUntil("Reconnect must reuse a subscribed remote and preserve a fresh timer") {
+            camera(go.id).isConnected && camera(go.id).primaryRecordCommand == .stopRecording
+        }
+        remote.peripheralManager(manager, central: peer, didUnsubscribeFrom: notify)
+        await waitUntil("Remote link must close") { !camera(go.id).isConnected }
+        store.remove(camera(go.id))
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        precondition(remote.resolveConnectionTimeout(cameraID: go.id) == .waitingForCamera,
+            "A forgotten camera must not reclaim the remote or start idle traffic")
     }
 
     private static func checkWatchCameraReconnect() async {
