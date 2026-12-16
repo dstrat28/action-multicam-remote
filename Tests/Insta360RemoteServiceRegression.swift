@@ -6,6 +6,7 @@ enum Insta360RemoteServiceRegression {
     private static let companionUUID = CBUUID(string: "0000D0FF-3C17-D293-8E48-14FE2E4DA212")
 
     static func main() {
+        checkGoUltra()
         let remote = Insta360RemoteService()
         let cameraID = UUID()
         var active: [UUID] = []
@@ -149,6 +150,92 @@ enum Insta360RemoteServiceRegression {
         precondition(!interruptedManager.isAdvertising, "Late publication callbacks must not revive an obsolete database")
         for service in interruptedManager.services { interrupted.peripheralManager(interruptedManager, didAdd: service, error: nil) }
         precondition(interruptedManager.isAdvertising)
-        print("Insta360 remote service regressions passed: atomic ATT batches, X3 companion profile/publication, reads, CE82 readiness and unicast backpressure (CoreBluetooth double).")
+        print("Insta360 remote service regressions passed: GO Ultra routing and idle traffic, atomic ATT batches, X3 companion profile/publication, reads, CE82 readiness and unicast backpressure (CoreBluetooth double).")
+    }
+
+    private static func checkGoUltra() {
+        let noFix = Insta360RemoteProtocol.noFixPacket(at: Date(timeIntervalSince1970: 0))
+        let expected = Data([0xfc, 0xef, 0xfe, 0x83, 0, 49]) +
+            Data(",26.7,\u{07},$GNRMC,000000.000,V,,,,,,,010170,,,N,V*2E".utf8)
+        precondition(noFix == expected, "No coordinates, no fix, valid payload length and checksum")
+        let remote = Insta360RemoteService()
+        let go = UUID(), name = "GO Ultra ABC123"
+        let sdk = CBCentral(), alias = CBCentral()
+        alias.maximumUpdateValueLength = 509
+        var camera = DiscoveredCamera(id: sdk.identifier, name: "ONE R DEF456", brand: .insta360, model: .insta360OneR,
+            rssi: -40, capabilities: [.record], connectionState: .connected, recordingState: .stopped,
+            isPaired: true, isSelected: false, lastSeen: Date(), insta360UsesSDK: true)
+        var known = [sdk.identifier: camera]
+        remote.knownCameraForPeer = { known[$0] }
+        var completions: [CameraCommandResult] = []
+        remote.onEvent = { if case let .commandCompleted(result) = $0 { completions.append(result) } }
+        remote.requestConnection(cameraID: go, cameraName: name)
+        let manager = CBPeripheralManager.instances.last!
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") } as! CBMutableCharacteristic
+        remote.peripheralManager(manager, central: sdk, didSubscribeTo: notify)
+        precondition(remote.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
+        remote.peripheralManager(manager, central: alias, didSubscribeTo: notify)
+        manager.acceptsUpdates = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        let start = remote.send(.startRecording, to: go, cameraName: name)
+        precondition(start.status == .queued)
+        manager.acceptsUpdates = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        precondition(manager.updates.isEmpty, "Idle traffic must not jump a queued shutter")
+        remote.peripheralManagerIsReady(toUpdateSubscribers: manager)
+        precondition(manager.updates.count == 1 && manager.updates[0].data == Insta360RemoteProtocol.shutterCommand)
+        precondition(completions.count == 1 && completions[0].status == .sent)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        precondition(manager.updates.count > 1 && manager.updates.dropFirst().allSatisfy { $0.data[3] == 0x83 })
+        precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === alias })
+        let previous = manager.updates.count
+        camera = DiscoveredCamera(id: alias.identifier, name: "GO Ultra GHI789", brand: .insta360, model: .insta360GoUltra,
+            rssi: -30, capabilities: [.record], connectionState: .discovered, recordingState: .unknown,
+            isPaired: false, isSelected: false, lastSeen: Date())
+        known[alias.identifier] = camera
+        remote.reconcileDiscoveredPeer(camera)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        precondition(manager.updates.count == previous && remote.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
+        notify.subscribedCentrals = [sdk, alias]
+        let restored = Insta360RemoteService()
+        restored.knownCameraForPeer = { known[$0] }
+        _ = restored.bluetoothState
+        let restoredManager = CBPeripheralManager.instances.last!
+        restored.peripheralManager(restoredManager, willRestoreState: [CBPeripheralManagerRestoredStateServicesKey: [service]])
+        restored.requestConnection(cameraID: go, cameraName: name)
+        precondition(restored.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
+        let exact = CBCentral(identifier: go)
+        restored.peripheralManager(restoredManager, central: exact, didSubscribeTo: notify)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        precondition(restoredManager.updates.isEmpty, "MTU too small for optional liveness")
+        precondition(restored.send(.startRecording, to: go, cameraName: name).status == .sent)
+        precondition(restoredManager.updates.first?.centrals?.first === exact)
+        restored.release(cameraID: go)
+
+        // Two pending remotes with rotating UUIDs must not be assigned
+        // each other's buttons by subscription order.
+        let mixed = Insta360RemoteService()
+        mixed.requestConnection(cameraID: go, cameraName: name)
+        let otherID = UUID()
+        mixed.requestConnection(cameraID: otherID, cameraName: "GO Ultra JKL012")
+        let mixedManager = CBPeripheralManager.instances.last!
+        let mixedService = mixedManager.services[0]
+        mixed.peripheralManager(mixedManager, didAdd: mixedService, error: nil)
+        let mixedNotify = mixedService.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let mixedWrite = mixedService.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        mixed.peripheralManager(mixedManager, central: alias, didSubscribeTo: mixedNotify)
+        precondition(mixed.send(.startRecording, to: go, cameraName: name).status == .skipped)
+        precondition(mixedManager.updates.isEmpty)
+        let identifier = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("JKL012".utf8)
+        mixed.peripheralManager(mixedManager, didReceiveWrite: [
+            CBATTRequest(central: alias, characteristic: mixedWrite, offset: 0, value: identifier)
+        ])
+        precondition(mixed.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
+        precondition(mixed.resolveConnectionTimeout(cameraID: otherID) == .commandReady)
+        mixed.peripheralManager(mixedManager, central: alias, didUnsubscribeFrom: mixedNotify)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        precondition(mixedManager.updates.isEmpty, "Unsubscribe stops idle traffic")
     }
 }

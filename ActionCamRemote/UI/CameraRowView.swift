@@ -91,7 +91,7 @@ struct CameraRowView: View {
     }
 
     private var rowStroke: Color {
-        if store.isCameraStopUnconfirmed(camera) {
+        if hasCaptureWarning {
             return Color.acrWarning.opacity(0.48)
         }
         if showsRecordingStatus {
@@ -206,8 +206,12 @@ struct CameraRowView: View {
         }
     }
 
+    private var hasCaptureWarning: Bool {
+        store.isCameraStopUnconfirmed(camera) || store.unconfirmedRemoteStartIDs.contains(camera.id)
+    }
+
     private var connectionIndicatorColor: Color {
-        if store.isCameraStopUnconfirmed(camera) {
+        if hasCaptureWarning {
             return .acrWarning
         }
         if showsRecordingStatus {
@@ -236,6 +240,9 @@ struct CameraRowView: View {
         if store.isCameraStopUnconfirmed(camera) {
             return "Stop not confirmed"
         }
+        if store.unconfirmedRemoteStartIDs.contains(camera.id) {
+            return "Start unconfirmed"
+        }
         if showsRecordingStatus {
             return "Recording"
         }
@@ -250,7 +257,7 @@ struct CameraRowView: View {
     }
 
     private var connectionTextColor: Color {
-        if store.isCameraStopUnconfirmed(camera) {
+        if hasCaptureWarning {
             return .acrWarning
         }
         return showsRecordingStatus ? .acrRecord : .acrMutedText
@@ -278,7 +285,7 @@ struct CameraRowView: View {
                                 guard let current = store.cameras.first(where: { $0.id == camera.id }),
                                       current.canSwitchCaptureMode,
                                       mode != (pendingCaptureMode ?? current.currentMode) else { return }
-                                setPendingCaptureMode(mode)
+                                if current.insta360UsesSDK != true { setPendingCaptureMode(mode) }
                                 store.switchMode(mode, for: current)
                             },
                             onSelectPreset: { preset in
@@ -321,7 +328,8 @@ struct CameraRowView: View {
                 .foregroundStyle(Color.acrAvailable)
                 .accessibilityHidden(showsChevron)
 
-            Text(activeGoProPreset?.name ?? resolvedMode?.displayName(for: camera.model) ?? "Choose Mode")
+            Text(camera.pendingSDKMode != nil ? "Switching…" :
+                    (activeGoProPreset?.name ?? resolvedMode?.displayName(for: camera.model) ?? "Choose Mode"))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.acrInk)
                 .lineLimit(1)

@@ -64,6 +64,9 @@ final class Insta360RemoteService: NSObject {
     private var buttonSequenceByCameraID: [UUID: Insta360RemoteButtonSequence] = [:]
     private var pendingCommands = Insta360RemoteCommandQueue()
     private var statusTimer: Timer?
+    private var noFixTimer: Timer?
+    private var noFixCameraIDs: Set<UUID> = []
+    private var updatesBlocked = false
     private var wakeTimer: Timer?
     private var pendingWake: WakeRequest?
     private var activeWake: WakeRequest?
@@ -74,6 +77,8 @@ final class Insta360RemoteService: NSObject {
     private var shouldReplaceRestoredWakeAdvertisement = false
 
     var onEvent: ((Insta360RemoteEvent) -> Void)?
+    var knownCameraForPeer: ((UUID) -> DiscoveredCamera?)?
+    var onOneRStatus: ((UUID, Data) -> Void)?
 
     override init() {
         super.init()
@@ -81,6 +86,7 @@ final class Insta360RemoteService: NSObject {
 
     deinit {
         statusTimer?.invalidate()
+        noFixTimer?.invalidate()
         wakeTimer?.invalidate()
     }
 
@@ -115,6 +121,16 @@ final class Insta360RemoteService: NSObject {
         }
         publishAndAdvertiseIfPossible()
         onEvent?(.log("\(cameraName): waiting for the camera to connect to the Insta360 GPS Remote service."))
+    }
+
+    // A camera using the SDK can also write to our advertised remote. Its
+    // CoreBluetooth ID must never consume another camera's remote request.
+    func reconcileDiscoveredPeer(_ camera: DiscoveredCamera) {
+        guard let assignedID = cameraIDByCentralID[camera.id],
+              let central = centralByCameraID[assignedID],
+              !canRepresent(camera, requestedID: assignedID) else { return }
+        unassign(central, from: assignedID, notifyDisconnected: true,
+                 reason: "discovery identified a different camera or control route")
     }
 
     func release(cameraID: UUID) {
@@ -264,7 +280,7 @@ final class Insta360RemoteService: NSObject {
                 cameraName: cameraName,
                 command: command,
                 status: .sent,
-                message: "The subscribed GPS Remote connection does not require an app heartbeat."
+                message: "The GPS Remote service manages its own connection."
             )
         }
 
@@ -553,6 +569,13 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
                     "Insta360 peer \(peer) wrote CE81 (\(data.count) bytes): \(hexString(data))"
                 ))
             }
+            // Some SDK-connected ONE R cameras also send their display
+            // packets on CE81. They never own another camera's CE82 buttons.
+            if let camera = knownCameraForPeer?(request.central.identifier),
+               camera.model == .insta360OneR, camera.insta360UsesSDK == true {
+                onOneRStatus?(camera.id, data)
+                continue
+            }
             let cameraID: UUID?
             if let identifier = Insta360RemoteProtocol.cameraIdentifier(from: data) {
                 cameraID = assignCamera(
@@ -572,6 +595,7 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        updatesBlocked = false
         flushPendingUpdates()
     }
 }
@@ -583,24 +607,32 @@ private extension Insta360RemoteService {
         }
         guard !unassignedCentrals.isEmpty, !requestedCameraIDs.isEmpty else { return }
 
-        let assignments = Insta360RemoteAssignmentStrategy.assignments(
-            peerIdentifiers: unassignedCentrals.map(\.identifier),
-            requestedCameraIDs: requestedCameraIDs,
-            assignedCameraIDs: Set(centralByCameraID.keys)
-        )
-        for central in unassignedCentrals {
-            guard let assignment = assignments[central.identifier] else { continue }
-            attach(
-                central,
-                assignment: assignment,
-                interaction: "CoreBluetooth state restoration"
-            )
-            reportedActiveCameraIDs.remove(assignment.cameraID)
-            onEvent?(.cameraConnected(assignment.cameraID))
+        // Prefer exact matches before considering aliases and unknown peers.
+        let ordered = unassignedCentrals.sorted { lhs, rhs in
+            requestedCameraIDs.contains(lhs.identifier) && !requestedCameraIDs.contains(rhs.identifier)
+        }
+        for central in ordered {
+            guard let id = assignCameraIfNeeded(central, interaction: "CoreBluetooth state restoration") else { continue }
+            reportedActiveCameraIDs.remove(id)
+            onEvent?(.cameraConnected(id))
         }
     }
 
+    func canRepresent(_ camera: DiscoveredCamera, requestedID: UUID) -> Bool {
+        guard camera.model != .unknown else { return true }
+        guard camera.usesInsta360GPSRemote else { return false }
+        if camera.id == requestedID { return true }
+        guard let name = cameraNamesByID[requestedID],
+              Insta360CameraNameClassifier.model(for: name) == camera.model else { return false }
+        guard Insta360CameraNameClassifier.isCredibleCameraName(camera.name),
+              Insta360CameraNameClassifier.isCredibleCameraName(name) else { return true }
+        return Insta360RemoteProtocol.wakeIdentifier(from: name) ==
+            Insta360RemoteProtocol.wakeIdentifier(from: camera.name)
+    }
+
     func assignCameraIfNeeded(_ central: CBCentral, interaction: String) -> UUID? {
+        let known = knownCameraForPeer?(central.identifier)
+        if let known, known.model != .unknown, !known.usesInsta360GPSRemote { return nil }
         if let existing = cameraIDByCentralID[central.identifier] {
             return existing
         }
@@ -638,9 +670,16 @@ private extension Insta360RemoteService {
         }
 
         let peer = peerLabel(central.identifier)
+        let candidates = requestedCameraIDs.filter { id in
+            centralByCameraID[id] == nil && (known.map { canRepresent($0, requestedID: id) } ?? true)
+        }
+        if candidates.count > 1, candidates.contains(where: isGoUltra) {
+            onEvent?(.log("Insta360 peer \(peer) could match multiple cameras. Waiting for its identifier before assigning GO Ultra controls."))
+            return nil
+        }
         guard let assignment = Insta360RemoteAssignmentStrategy.assignment(
             peerIdentifier: central.identifier,
-            requestedCameraIDs: requestedCameraIDs,
+            requestedCameraIDs: candidates,
             assignedCameraIDs: Set(centralByCameraID.keys)
         ) else {
             onEvent?(.log("Unassigned Insta360 peer \(peer) initiated a \(interaction)."))
@@ -657,6 +696,8 @@ private extension Insta360RemoteService {
         interaction: String
     ) -> UUID? {
         cameraIdentifierByCentralID[central.identifier] = identifier
+        if let known = knownCameraForPeer?(central.identifier),
+           known.model != .unknown, !known.usesInsta360GPSRemote { return nil }
         let identifierLabel = String(data: identifier, encoding: .ascii) ?? hexString(identifier)
         guard let cameraID = Insta360RemoteAssignmentStrategy.cameraID(
             matching: identifier,
@@ -794,6 +835,10 @@ private extension Insta360RemoteService {
 
     func clearActiveSessions(clearPublishedService: Bool) {
         let connectedCameraIDs = Array(centralByCameraID.keys)
+        noFixCameraIDs.removeAll()
+        noFixTimer?.invalidate()
+        noFixTimer = nil
+        updatesBlocked = false
         wakeTimer?.invalidate()
         wakeTimer = nil
         pendingWake = nil
@@ -1002,9 +1047,45 @@ private extension Insta360RemoteService {
         sessionIDByCameraID[cameraID] = UUID()
         buttonSequenceByCameraID[cameraID] = Insta360RemoteButtonSequence()
         recordingStatusByCameraID[cameraID] = Insta360RemoteRecordingStatus()
+        guard isGoUltra(cameraID),
+              requestedCameraIDs.contains(cameraID),
+              let central = centralByCameraID[cameraID],
+              subscribedCentralIDs.contains(central.identifier),
+              central.maximumUpdateValueLength >= Insta360RemoteProtocol.noFixPacket(at: Date()).count else { return }
+        noFixCameraIDs.insert(cameraID)
+        guard noFixTimer == nil else { return }
+        // Some cameras go silent between subscription and the first
+        // button. Reproduce the remote's idle traffic on GO Ultra only.
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            self?.sendNoFixUpdates()
+        }
+        noFixTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func isGoUltra(_ cameraID: UUID) -> Bool {
+        Insta360CameraNameClassifier.model(for: cameraNamesByID[cameraID] ?? "") == .insta360GoUltra
+    }
+
+    func sendNoFixUpdates() {
+        // Liveness is disposable. Never queue it or let it jump a button.
+        guard !updatesBlocked, pendingCommands.first == nil, let notifyCharacteristic else { return }
+        let packet = Insta360RemoteProtocol.noFixPacket(at: Date())
+        for id in noFixCameraIDs {
+            guard let central = centralByCameraID[id], subscribedCentralIDs.contains(central.identifier),
+                  central.maximumUpdateValueLength >= packet.count else { continue }
+            if !peripheralManager.updateValue(packet, for: notifyCharacteristic, onSubscribedCentrals: [central]) {
+                updatesBlocked = true
+                return
+            }
+        }
     }
 
     func clearCommandSession(for cameraID: UUID) {
+        if noFixCameraIDs.remove(cameraID) != nil, noFixCameraIDs.isEmpty {
+            noFixTimer?.invalidate()
+            noFixTimer = nil
+        }
         sessionIDByCameraID.removeValue(forKey: cameraID)
         buttonSequenceByCameraID.removeValue(forKey: cameraID)
         recordingStatusByCameraID.removeValue(forKey: cameraID)
@@ -1080,10 +1161,16 @@ private extension Insta360RemoteService {
     }
 
     func transmitButton(_ template: Data, to cameraID: UUID, characteristic: CBMutableCharacteristic, central: CBCentral) -> Bool {
+        guard !updatesBlocked else { return false }
         var sequence = buttonSequenceByCameraID[cameraID] ?? Insta360RemoteButtonSequence()
         let packet = sequence.packet(template)
-        guard peripheralManager.updateValue(packet, for: characteristic, onSubscribedCentrals: [central]) else { return false }
-        onEvent?(.log("Insta360 button sent to \(peerLabel(central.identifier)), sequence \(sequence.value): \(hexString(packet))"))
+        guard peripheralManager.updateValue(packet, for: characteristic, onSubscribedCentrals: [central]) else {
+            updatesBlocked = true
+            return false
+        }
+        let identity = assignmentMatchByCentralID[central.identifier]?.rawValue ?? "unverified"
+        let idle = noFixCameraIDs.contains(cameraID) ? ", no-fix stream enabled" : ""
+        onEvent?(.log("Insta360 button sent to \(peerLabel(central.identifier)), \(identity)\(idle), sequence \(sequence.value): \(hexString(packet))"))
         sequence.didSend()
         buttonSequenceByCameraID[cameraID] = sequence
         return true

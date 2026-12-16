@@ -32,6 +32,9 @@ public final class INSCameraOptions: NSObject {
     public var storageStateList: NSMutableArray?
 }
 public final class INSCaptureOptions: NSObject {}
+public final class INSCameraRequestOptions: NSObject {
+    public var timeout: TimeInterval = 0
+}
 public final class INSTakePictureOptions: NSObject {}
 public final class INSCameraManager: NSObject {
     private static let instance = INSCameraManager()
@@ -57,6 +60,7 @@ public protocol INSCameraBasicCommands: AnyObject {
     func setOptions(_ options: INSCameraOptions, forTypes: [NSNumber], completion: @escaping (Error?, [NSNumber]?) -> Void)
     func getCurrentCaptureStatus(completion: @escaping (Error?, INSCameraCaptureStatus?) -> Void)
     func getOptionsWithTypes(_ types: [NSNumber], completion: @escaping (Error?, INSCameraOptions?, [NSNumber]?) -> Void)
+    func getOptionsWithTypes(_ types: [NSNumber], requestOptions: INSCameraRequestOptions?, completion: @escaping (Error?, INSCameraOptions?, [NSNumber]?) -> Void)
 }
 public final class SDKTestCommands: INSCameraBasicCommands {
     public var status = INSCameraCaptureStatus()
@@ -78,6 +82,7 @@ public final class SDKTestCommands: INSCameraBasicCommands {
     public private(set) var statusRequests = 0
     public private(set) var modeChanges = 0
     public private(set) var optionRequests: [[NSNumber]] = []
+    public private(set) var modeReadTimeout: TimeInterval?
     public var startCompletion: ((Error?) -> Void)?
     public init() {}
     public func sendHeartbeats(with options: Any?) { heartbeats += 1 }
@@ -108,6 +113,10 @@ public final class SDKTestCommands: INSCameraBasicCommands {
         let snapshot = INSCameraCaptureStatus()
         snapshot.state = status.state; snapshot.captureTime = status.captureTime
         completion(nil, snapshot)
+    }
+    public func getOptionsWithTypes(_ types: [NSNumber], requestOptions: INSCameraRequestOptions?, completion: @escaping (Error?, INSCameraOptions?, [NSNumber]?) -> Void) {
+        modeReadTimeout = requestOptions?.timeout
+        getOptionsWithTypes(types, completion: completion)
     }
     public func getOptionsWithTypes(_ types: [NSNumber], completion: @escaping (Error?, INSCameraOptions?, [NSNumber]?) -> Void) {
         optionRequests.append(types)

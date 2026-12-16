@@ -3,6 +3,7 @@ import Foundation
 @main
 enum Insta360SDKSessionRegression {
     static func main() {
+        checkOneRFeedback()
         let first = Insta360SDKSession(cameraID: UUID(), cameraName: "X5")
         let second = Insta360SDKSession(cameraID: UUID(), cameraName: "X6")
         var results: [CameraCommandResult] = []
@@ -308,5 +309,35 @@ enum Insta360SDKSessionRegression {
         slowMode.tick(at: 6) // A delayed mode callback preserves the capture observation's age.
         precondition(slowMode.send(.startRecording, at: 6).status == .skipped)
         print("Insta360 SDK session regressions passed (synthetic; no camera validation).")
+    }
+
+    private static func checkOneRFeedback() {
+        var feedback = Insta360OneRModeFeedback()
+        let name = "ONE R ABC123"
+        let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+        let header = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17])
+        let video = header + Data([1, 0x60])
+        let videoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
+        let photoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 18, 0, 8, 0x5e, 0]) + Data("18MP 6K2:1|OFF".utf8)
+        feedback.receive(video, cameraName: name, at: 0)
+        feedback.receive(videoDisplay, cameraName: name, at: 0.1)
+        precondition(feedback.mode(at: 0) == nil)
+        feedback.receive(serial, cameraName: name, at: 1)
+        precondition(feedback.mode(at: 1) == .video && feedback.mode(at: 5.01) == nil)
+        feedback.receive(header + Data([1, 0x70]), cameraName: name, at: 6)
+        feedback.receive(videoDisplay, cameraName: name, at: 6)
+        precondition(feedback.mode(at: 6) == nil)
+        feedback.receive(photoDisplay, cameraName: name, at: 6)
+        precondition(feedback.mode(at: 6) == .photo)
+        feedback.receive(header + Data([3, 0x60]), cameraName: name, at: 7)
+        precondition(feedback.mode(at: 7) == nil)
+        feedback.receive(video, cameraName: name, at: 8)
+        feedback.receive(videoDisplay, cameraName: name, at: 8)
+        feedback.receive(serial, cameraName: "ONE R DEF456", at: 9)
+        precondition(feedback.mode(at: 9) == nil)
+        feedback.receive(serial, cameraName: name, at: 10)
+        feedback.receive(video.dropLast(), cameraName: name, at: 10)
+        feedback.receive(Data([0xfe, 0xef, 0xfe, 2, 0x81, 5, 0, 0, 0x48, 0xa, 0x60]), cameraName: name, at: 10)
+        precondition(feedback.mode(at: 10) == nil)
     }
 }

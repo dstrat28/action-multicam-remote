@@ -144,9 +144,21 @@ its underlying recording state remains unknown. Missing confirmation adds no new
 recording lockout.
 
 The sequence behavior comes from [physical X4 remote observations](https://github.com/TheAngryRaven/insta360-ble-gps-spec/blob/7964f1133e5d0f2c7eb73aaaaf5d6ebdd2127199/README.md).
-Applicability to other GPS Remote models is inferred from the shared packet
-format, not verified on those cameras. The proposed continuous GPS liveness
-stream is not implemented; its necessity is not established across models.
+GO Ultra uses an experimental part of that X4 protocol. While subscribed with
+enough space for the packet, it receives 10 Hz CE82 RMC messages marked void
+with blank position and motion fields. No phone location is read. The stream
+pauses when Bluetooth is busy and yields to queued buttons. Its effect on
+GO Ultra firmware and battery life still needs hardware testing. A Start with
+no timer shows **Start unconfirmed** after the feedback window. Check the
+physical camera before another press because a second toggle could stop it.
+
+The remote service checks incoming peer IDs against discovered cameras,
+including on restoration. SDK and direct-control cameras are excluded from
+GPS Remote assignment. A provisional assignment is released if a later scan
+shows a different model, serial, or route. When several possible targets
+include a GO Ultra, an unidentified peer must wait for identification. With a
+single candidate a subscription can still be provisional. A successful BLE
+write alone cannot identify the camera or confirm recording.
 
 Multicam has not been tested on Insta360 hardware. Host checks replay documented
 packets and exercise parser boundaries, command correlation, timeouts, fallback
@@ -160,9 +172,11 @@ video family. Start preserves the camera-selected video submode; normal Video
 or Photo is written only when explicitly selected in the mode menu. Other active
 video submodes are displayed as `Camera Video` without guessing a vendor name.
 Only defined SDK video submodes (0 through 15) qualify. Photo, undefined,
-inactive, and incomplete mode reports block video Start. Mode readback follows
-the vendor example's Photo-first priority, so `(0, 0)` reports Photo and blocks
-video Start. Both mode fields must be returned successfully. When active video
+inactive, and incomplete mode reports block video Start. Mode readback normally
+follows the vendor's Photo-first priority. Both SDK fields must succeed.
+For the ONE R exception see [mode confirmation](insta360-sdk-prototype.md#one-r-mode-confirmation).
+While an SDK mode change is pending the shutter cannot initiate a capture.
+When active video
 status conflicts with Photo readback, the mode is cleared and recording status
 is retained so Stop remains available. Command confirmation lasts up to 25
 seconds, and 30 seconds without valid status closes the session. ACK means

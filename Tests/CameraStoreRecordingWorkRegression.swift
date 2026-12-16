@@ -86,6 +86,7 @@ enum CameraStoreRecordingWorkRegression {
         store.disconnect(store.cameras[0])
         await waitUntil("Disconnect must permit discovery again") { store.isScanning }
         await checkPreservedSDKModes(store)
+        await checkMixedInsta360Connections()
         await checkInsta360DiscoveryRecovery(name: "X3 ABC123", model: .insta360X3, shortenedName: "X3")
         await checkInsta360DiscoveryRecovery(name: "GO 3S ABC123", model: .insta360Go3S, shortenedName: "GO 3")
         await checkNewerInsta360IdentitySurvivesWeakScan()
@@ -101,6 +102,75 @@ enum CameraStoreRecordingWorkRegression {
         await checkDJIStopRecovery(.cameraRestarted)
         await checkDJIStopRecovery(.reconnectTimeout)
         print("Store recording-work checks passed: SDK mode preservation, quick transitions, pairing, discovery, disconnect and Watch reconnect.")
+    }
+
+    private static func checkMixedInsta360Connections() async {
+        let store = CameraStore(demoMode: true)
+        store.isDemoMode = false
+        let one = DiscoveredCamera(id: UUID(), name: "ONE R ABC123", brand: .insta360, model: .insta360OneR,
+            rssi: -40, capabilities: [.record, .mode, .status], connectionState: .discovered,
+            recordingState: .unknown, isPaired: true, isSelected: false, lastSeen: Date())
+        let go = DiscoveredCamera(id: UUID(), name: "GO Ultra DEF456", brand: .insta360, model: .insta360GoUltra,
+            rssi: -40, capabilities: [.record, .status], connectionState: .discovered,
+            recordingState: .unknown, isPaired: true, isSelected: true, lastSeen: Date())
+        store.cameras = [one, go]
+        func camera(_ id: UUID) -> DiscoveredCamera { store.cameras.first { $0.id == id }! }
+        store.connect(go)
+        let manager = CBPeripheralManager.instances.last!
+        let remote = manager.delegate as! Insta360RemoteService
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let sdkPeer = CBCentral(identifier: one.id)
+        func receive(_ peer: CBCentral, _ data: Data) {
+            let request = CBATTRequest(central: peer, characteristic: write, offset: 0, value: data)
+            remote.peripheralManager(manager, didReceiveWrite: [request])
+            precondition(manager.responses.last?.result == .success)
+        }
+        store.connect(one)
+        let commands = INSBluetoothManager.instances.last!.commands
+        commands.options.photoSubMode = 0
+        commands.options.videoSubMode = 100
+        commands.appliesModeChanges = false
+        await waitUntil("ONE R must be on the SDK") { camera(one.id).currentMode == .photo }
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 2, 0x81, 5, 0, 0, 0x48, 10, 0x60]))
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8))
+        remote.peripheralManager(manager, central: sdkPeer, didSubscribeTo: notify)
+        precondition(remote.resolveConnectionTimeout(cameraID: go.id) == .waitingForCamera)
+        store.switchMode(.video, for: camera(one.id))
+        await waitUntil("The SDK pending state must reach the row") { camera(one.id).pendingSDKMode == .video }
+        let pending = camera(one.id)
+        precondition(pending.primaryRecordCommand == nil && !pending.canSwitchCaptureMode && !pending.isReadyForMulticamStart)
+        await waitUntil("The SDK must have accepted Video") { store.eventLog.contains { $0.contains("Set Video: SDK accepted") } }
+        commands.options.videoSubMode = 0
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x60]))
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8))
+        await waitUntil("Video feedback from the same ONE R must unlock Record") {
+            camera(one.id).pendingSDKMode == nil && camera(one.id).primaryRecordCommand == .startRecording
+        }
+        precondition(commands.modeChanges == 1 && commands.photos == 0 && commands.starts == 0)
+
+        let peer = CBCentral()
+        peer.maximumUpdateValueLength = 509
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        await waitUntil("GO Ultra must be connected independently") { camera(go.id).isConnected }
+        store.startRecording(camera(go.id))
+        await waitUntil("A silent shutter must become visibly unconfirmed", timeout: .seconds(10)) {
+            store.unconfirmedRemoteStartIDs.contains(go.id)
+        }
+        precondition(camera(go.id).recordingState == .unknown)
+        precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === peer })
+        precondition(manager.updates.filter { $0.data[3] == 0x86 }.map(\.data) == [Insta360RemoteProtocol.shutterCommand])
+        precondition(manager.updates.contains { $0.data[3] == 0x83 })
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        receive(peer, timer)
+        await waitUntil("Late GO feedback must clear the warning") {
+            camera(go.id).recordingState == .recording && !store.unconfirmedRemoteStartIDs.contains(go.id)
+        }
+        precondition(commands.photos == 0 && commands.starts == 0)
+        store.disconnect(camera(one.id))
+        store.disconnect(camera(go.id))
     }
 
     private static func checkWatchCameraReconnect() async {

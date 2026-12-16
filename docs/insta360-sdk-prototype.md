@@ -197,7 +197,7 @@ automatic routing does not remove those legacy implementations.
   changes, capture status, elapsed time, battery, and storage. Record preserves
   the camera-selected video submode; only an explicit mode-selection action
   writes normal Video or Photo. Mode reads require successful `photoSubMode`
-  and `videoSubMode` options. Follow the vendor example's Photo-first priority:
+  and `videoSubMode` options. Except for [ONE R](#one-r-mode-confirmation), follow the vendor example's Photo-first priority:
   normal Photo (0) takes precedence even when Video is also 0. Other active
   Photo submodes remain unknown and never fall through to Video. Video is
   considered only when Photo is inactive (100); a defined SDK video value from
@@ -216,7 +216,7 @@ automatic routing does not remove those legacy implementations.
   every 30 seconds and expire after 75; only successful fields are applied.
 - Start, Photo, and mode changes require stopped status no older than five seconds.
   Start requires a confirmed active video family; Photo requires normal Photo.
-  Photo (including the `(0, 0)` pair), undefined, inactive, and incomplete mode
+  Photo, an unresolved `(0, 0)` pair, undefined, inactive, and incomplete mode
   reads cannot authorize video Start, and Start never changes those modes
   automatically. Explicit Stop remains available with unknown status. Stop can
   supersede pending capture/mode confirmation.
@@ -239,6 +239,33 @@ capture modes, and highlight tags are outside this Bluetooth integration.
 Preserving a camera-selected video submode is not hardware validation of that
 mode: FreeFrame mapping, firmware behavior, and resulting footage still need
 physical-camera confirmation.
+
+## ONE R mode confirmation
+
+The 1.3.8 report showed accepted Video requests and a confirmation timeout.
+It did not include the two raw SDK mode values. The ONE R also wrote CE81
+display packets while another camera used the remote service. The sequence
+included a normal video selector with `5.7K 2:1|30`, a photo selector with
+`18MP 6K2:1|OFF` and a return to video. The source of those changes is unknown.
+
+ONE R reads both fields in the [vendor example's order](https://github.com/Insta360Develop/Insta360-Developer_Docs/blob/main/docs/en/sdk/x-ace-go/ios/api.md#retrieve-the-current-capture-mode)
+with its ten-second request timeout. Diagnostics log changed raw values and
+the SDK success list. Only a successful `(0, 0)` pair needs extra evidence on
+this model. The SDK client's Bluetooth UUID and the reported six-character
+identifier must both match. A normal selector (`01 60` or `01 70`) needs a
+matching subsequent settings line within five seconds. The two-byte mode
+format is also described in [community remote captures](https://github.com/SchrodiL/insta360-ble-protocol/blob/main/PROTOCOL-DECODED.md).
+Earlier selector evidence is discarded when the SDK accepts a mode change.
+A fresh stopped SDK status is still required. An unambiguous SDK result takes
+priority. Without corroboration the zero pair remains unknown.
+
+This uses unsolicited status only when the remote service is already active.
+The ONE R never sends a remote shutter toggle or starts a second connection.
+Test with the ONE R alone and alongside a GO Ultra. Check Video and Photo on
+the camera screen, compare the raw readbacks after each change, and verify
+one Start and one Stop on the physical camera. For the GO Ultra, pair with
+the camera in normal Video, leave it idle for at least 90 seconds, then press
+Record once. Check the camera indicator, timer and saved clip before retrying.
 
 ## Verification and remaining uncertainty
 

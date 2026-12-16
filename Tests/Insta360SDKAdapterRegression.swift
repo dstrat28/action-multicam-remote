@@ -3,6 +3,7 @@ import Foundation
 import INSCameraServiceSDK
 
 private final class Events {
+    var logs: [String] = []
     var connections: [CameraConnectionState] = []
     var updates: [CameraStatusUpdate] = []
     var results: [CameraCommandResult] = []
@@ -25,9 +26,60 @@ enum Insta360SDKAdapterRegression {
         let events = Events()
         let client = Insta360SDKClient(cameraID: UUID(), cameraName: name, cameraModel: model,
             onStatus: { _, state, _ in events.connections.append(state) },
-            onCameraStatus: { _, update in events.updates.append(update) }, onLog: { _ in },
+            onCameraStatus: { _, update in events.updates.append(update) }, onLog: { events.logs.append($0) },
             onCommandCompleted: { events.results.append($0) })
         return (client, events)
+    }
+
+    private static func checkOneRModeConfirmation() {
+        let (client, events) = make("ONE R ABC123", model: .insta360OneR)
+        client.didConnect()
+        let commands = INSBluetoothManager.instances.last!.commands
+        commands.appliesModeChanges = false
+        commands.options.photoSubMode = 0
+        commands.options.videoSubMode = 0
+        waitUntil { events.connections.last == .connected }
+        precondition(commands.modeReadTimeout == 10 && commands.optionRequests.first == [41, 40])
+        precondition(events.updates.last?.currentMode == nil && client.send(.capturePhoto).status == .skipped)
+        let video = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x60])
+        let display = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
+        let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+        client.observeOneRStatus(video)
+        client.observeOneRStatus(display)
+        client.observeOneRStatus(serial)
+        let setVideo = client.send(.setMode(.video))
+        precondition(events.updates.last?.pendingSDKMode == .video && events.updates.last?.currentMode == nil)
+        spin(1.7)
+        precondition(events.results.isEmpty, "Pre-acceptance display data cannot confirm a mode switch")
+        precondition(events.logs.contains { $0.contains("photoSubMode=0, videoSubMode=0") })
+        client.observeOneRStatus(video)
+        spin(1.6)
+        precondition(events.results.isEmpty, "A mode preview alone cannot confirm Video")
+        client.observeOneRStatus(display)
+        waitUntil { events.results.contains { $0.id == setVideo.id && $0.status == .sent } }
+        precondition(events.updates.last?.currentMode == .video && events.updates.last?.pendingSDKMode == nil)
+        precondition(commands.modeChanges == 1 && commands.starts == 0 && commands.photos == 0)
+        commands.optionsError = NSError(domain: "Partial", code: 206)
+        commands.successTypesOverride = [41]
+        waitUntil { events.updates.last?.currentMode == nil }
+        precondition(client.send(.startRecording).status == .skipped, "Both SDK fields are required")
+        commands.optionsError = nil
+        commands.successTypesOverride = nil
+        commands.options.videoSubMode = 100
+        client.observeOneRStatus(video)
+        client.observeOneRStatus(display)
+        waitUntil { events.updates.last?.currentMode == .photo }
+        precondition(client.send(.startRecording).status == .skipped)
+        client.disconnectManagedConnection()
+        client.didConnect()
+        let replacement = INSBluetoothManager.instances.last!.commands
+        replacement.options.photoSubMode = 0
+        replacement.options.videoSubMode = 0
+        client.observeOneRStatus(video)
+        client.observeOneRStatus(display)
+        waitUntil { events.connections.filter { $0 == .connected }.count == 2 }
+        precondition(events.updates.last?.currentMode == nil, "A new session needs its own serial")
+        client.disconnectManagedConnection()
     }
 
     static func main() {
@@ -350,6 +402,7 @@ enum Insta360SDKAdapterRegression {
             "Only one optional request may be outstanding; retain the 30-second cadence")
         optional.disconnectManagedConnection()
 
-        print("Insta360 SDK adapter regressions passed: initialization, per-camera routing, X3 capture, stale replies/delegates, capture supersession, status polling and cleanup (SDK double).")
+        checkOneRModeConfirmation()
+        print("Insta360 SDK adapter regressions passed: initialization, per-camera routing, ONE R mode feedback, X3 capture, stale replies/delegates, capture supersession, status polling and cleanup (SDK double).")
     }
 }
