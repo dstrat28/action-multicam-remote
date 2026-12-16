@@ -152,13 +152,14 @@ GO Ultra firmware and battery life still needs hardware testing. A Start with
 no timer shows **Start unconfirmed** after the feedback window. Check the
 physical camera before another press because a second toggle could stop it.
 
-The remote service checks incoming peer IDs against discovered cameras,
-including on restoration. SDK and direct-control cameras are excluded from
-GPS Remote assignment. A provisional assignment is released if a later scan
-shows a different model, serial, or route. When several possible targets
-include a GO Ultra, an unidentified peer must wait for identification. With a
-single candidate a subscription can still be provisional. A successful BLE
-write alone cannot identify the camera or confirm recording.
+The remote service checks incoming peer IDs against discovered cameras
+during subscription, restoration and serial identification. SDK and
+direct-control cameras are excluded from GPS Remote assignment. A conflicting
+model, serial or route releases the assignment and discards queued commands.
+If several cameras could match and one is a GO Ultra, the app waits for
+the peer to identify itself. A single candidate can still receive a provisional
+assignment. A successful BLE write alone cannot identify the camera or confirm
+recording.
 
 Multicam has not been tested on Insta360 hardware. Host checks replay documented
 packets and exercise parser boundaries, command correlation, timeouts, fallback
@@ -176,13 +177,15 @@ inactive, and incomplete mode reports block video Start. Mode readback normally
 follows the vendor's Photo-first priority. Both SDK fields must succeed.
 For the ONE R exception see [mode confirmation](insta360-sdk-prototype.md#one-r-mode-confirmation).
 While an SDK mode change is pending the shutter cannot initiate a capture.
-When active video
-status conflicts with Photo readback, the mode is cleared and recording status
-is retained so Stop remains available. Command confirmation lasts up to 25
-seconds, and 30 seconds without valid status closes the session. ACK means
-acceptance, not confirmed recording state. SDK-enabled
-builds select the SDK automatically for compatible models. Active links retain
-their backend until reconnect; failures never trigger a legacy shutter action.
+Mode replies that arrive more than five seconds after the capture status
+are discarded. The next poll requests fresh status without resending the command.
+When active video status conflicts with Photo readback, the app clears the
+mode and retains recording status so Stop remains available. The app waits
+up to 25 seconds for command confirmation and closes the session after 30
+seconds without valid status. An acknowledgment alone cannot confirm recording.
+SDK-enabled builds select the SDK automatically for compatible models. Active
+links retain their backend until reconnect. Failures never trigger a legacy
+shutter action.
 
 Established SDK recording continues capture-status polling without rereading
 Photo/Video mode on every cycle. Transitions, stale/unknown state and pending

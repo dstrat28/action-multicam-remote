@@ -79,6 +79,18 @@ enum Insta360SDKAdapterRegression {
         client.observeOneRStatus(display)
         waitUntil { events.connections.filter { $0 == .connected }.count == 2 }
         precondition(events.updates.last?.currentMode == nil, "A new session needs its own serial")
+        replacement.holdOptions = true
+        let delayed = client.send(.setMode(.video))
+        waitUntil { replacement.heldOptions.contains { $0.0.contains(41) } }
+        spin(5.2) // The SDK mode request can outlive the five-second capture status.
+        replacement.releaseOptions()
+        spin(0.1)
+        precondition(!events.results.contains { $0.id == delayed.id },
+            "A delayed mode response cannot confirm against an expired stopped observation")
+        replacement.holdOptions = false
+        replacement.releaseOptions()
+        waitUntil { events.results.contains { $0.id == delayed.id && $0.status == .sent } }
+        precondition(replacement.modeChanges == 1)
         client.disconnectManagedConnection()
     }
 

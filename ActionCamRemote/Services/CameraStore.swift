@@ -28,7 +28,8 @@ final class CameraStore {
     var bluetoothStateLabel = "Unknown"
     var isDemoMode = false
     var cameraDiagnosticsByID: [UUID: String] = [:]
-    private(set) var unconfirmedRemoteStartIDs: Set<UUID> = []
+    private var unconfirmedRemoteStartIDs: Set<UUID> = []
+    private static let unconfirmedStartMessage = "Start unconfirmed. Check the camera before pressing Record again. Another press can stop recording."
     var nanoPairingConfirmation: NanoPairingConfirmation?
     private(set) var djiPhoneGPSCameraIDs: Set<UUID> = []
     private var stopState = CameraStopState() {
@@ -621,8 +622,12 @@ final class CameraStore {
         }
     }
 
+    func isCameraStartUnconfirmed(_ camera: DiscoveredCamera) -> Bool {
+        unconfirmedRemoteStartIDs.contains(camera.id)
+    }
+
     func cameraDiagnosticDetail(for camera: DiscoveredCamera) -> String? {
-        cameraDiagnosticsByID[camera.id]
+        isCameraStartUnconfirmed(camera) ? Self.unconfirmedStartMessage : cameraDiagnosticsByID[camera.id]
     }
 
     func isCameraReadyConnected(_ camera: DiscoveredCamera) -> Bool {
@@ -1399,7 +1404,7 @@ private extension CameraStore {
                let camera = cameras.first(where: { $0.id == id }),
                camera.usesInsta360GPSRemote, camera.recordingState == .starting {
                 unconfirmedRemoteStartIDs.insert(id)
-                setCameraDiagnostic("Start unconfirmed. Check the camera before pressing Record again. Another press can stop recording.", for: camera)
+                appendLog("\(camera.name): \(Self.unconfirmedStartMessage)")
             } else if update.recordingState == .recording {
                 unconfirmedRemoteStartIDs.remove(id)
             }
@@ -3214,6 +3219,10 @@ private extension CameraStore {
             finishStopFeedback(for: result.cameraID, matching: result.id)
         }
         guard let camera = cameras.first(where: { $0.id == result.cameraID }) else { return }
+        if camera.insta360UsesSDK == true, case .setMode = result.command,
+           commandResults.first(where: { $0.cameraID == camera.id })?.id == result.id {
+            cameraDiagnosticsByID[camera.id] = result.message
+        }
         let action = CameraCommandFailurePolicy.action(
             for: result, brand: camera.brand, among: commandResults,
             hasPendingExplicitStart: pendingStartCameraIDs.contains(camera.id),
@@ -3656,10 +3665,6 @@ private extension CameraStore {
             break
         }
         guard let index = cameras.firstIndex(where: { $0.id == id }) else { return }
-        if state != .connected, cameras[index].pendingSDKMode != nil {
-            cameras[index].pendingSDKMode = nil
-        }
-        if state != .connected, unconfirmedRemoteStartIDs.contains(id) { unconfirmedRemoteStartIDs.remove(id) }
         if state == .connected, !isDemoMode, cameras[index].behavior.usesDJIRSDKControl,
            stopState.needsReplay(id), djiRecordingState == nil {
             // Keep the reconnect timeout until a verified, awake report tells us whether to replay Stop.
@@ -3777,6 +3782,8 @@ private extension CameraStore {
         let appliedState = appliedConnectionState(for: cameras[index], requestedState: requestedState)
         cameras[index].connectionState = appliedState
         if appliedState != .connected {
+            cameras[index].pendingSDKMode = nil
+            unconfirmedRemoteStartIDs.remove(id)
             cameras[index].goProPresets = nil
             cameras[index].activeGoProPresetID = nil
         }

@@ -207,7 +207,7 @@ struct CameraRowView: View {
     }
 
     private var hasCaptureWarning: Bool {
-        store.isCameraStopUnconfirmed(camera) || store.unconfirmedRemoteStartIDs.contains(camera.id)
+        store.isCameraStopUnconfirmed(camera) || store.isCameraStartUnconfirmed(camera)
     }
 
     private var connectionIndicatorColor: Color {
@@ -240,7 +240,7 @@ struct CameraRowView: View {
         if store.isCameraStopUnconfirmed(camera) {
             return "Stop not confirmed"
         }
-        if store.unconfirmedRemoteStartIDs.contains(camera.id) {
+        if store.isCameraStartUnconfirmed(camera) {
             return "Start unconfirmed"
         }
         if showsRecordingStatus {

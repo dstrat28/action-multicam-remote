@@ -618,10 +618,9 @@ private extension Insta360RemoteService {
         }
     }
 
-    func canRepresent(_ camera: DiscoveredCamera, requestedID: UUID) -> Bool {
-        guard camera.model != .unknown else { return true }
+    func canRepresent(_ camera: DiscoveredCamera?, requestedID: UUID) -> Bool {
+        guard let camera, camera.model != .unknown else { return true }
         guard camera.usesInsta360GPSRemote else { return false }
-        if camera.id == requestedID { return true }
         guard let name = cameraNamesByID[requestedID],
               Insta360CameraNameClassifier.model(for: name) == camera.model else { return false }
         guard Insta360CameraNameClassifier.isCredibleCameraName(camera.name),
@@ -646,6 +645,7 @@ private extension Insta360RemoteService {
         }
 
         if requestedCameraIDs.contains(central.identifier) {
+            guard canRepresent(known, requestedID: central.identifier) else { return nil }
             if let assignedCentral = centralByCameraID[central.identifier],
                assignedCentral.identifier != central.identifier {
                 let existingMatch = assignmentMatchByCentralID[assignedCentral.identifier]
@@ -671,7 +671,7 @@ private extension Insta360RemoteService {
 
         let peer = peerLabel(central.identifier)
         let candidates = requestedCameraIDs.filter { id in
-            centralByCameraID[id] == nil && (known.map { canRepresent($0, requestedID: id) } ?? true)
+            centralByCameraID[id] == nil && canRepresent(known, requestedID: id)
         }
         if candidates.count > 1, candidates.contains(where: isGoUltra) {
             onEvent?(.log("Insta360 peer \(peer) could match multiple cameras. Waiting for its identifier before assigning GO Ultra controls."))
@@ -696,26 +696,21 @@ private extension Insta360RemoteService {
         interaction: String
     ) -> UUID? {
         cameraIdentifierByCentralID[central.identifier] = identifier
-        if let known = knownCameraForPeer?(central.identifier),
-           known.model != .unknown, !known.usesInsta360GPSRemote { return nil }
+        let known = knownCameraForPeer?(central.identifier)
         let identifierLabel = String(data: identifier, encoding: .ascii) ?? hexString(identifier)
         guard let cameraID = Insta360RemoteAssignmentStrategy.cameraID(
             matching: identifier,
             cameraNamesByID: cameraNamesByID,
             requestedCameraIDs: requestedCameraIDs
-        ) else {
+        ), canRepresent(known, requestedID: cameraID) else {
             let peer = peerLabel(central.identifier)
-            onEvent?(.log(
-                "Insta360 peer \(peer) identified itself as \(identifierLabel), which is not a requested camera."
-            ))
-            if let existingMatch = assignmentMatchByCentralID[central.identifier],
-               existingMatch.authorityRank < Insta360RemoteAssignmentMatch.cameraSerialIdentifier.authorityRank,
-               let fallbackCameraID = cameraIDByCentralID[central.identifier] {
+            onEvent?(.log("Insta360 peer \(peer) reported \(identifierLabel) without a compatible remote request."))
+            if let assignedID = cameraIDByCentralID[central.identifier] {
                 unassign(
                     central,
-                    from: fallbackCameraID,
+                    from: assignedID,
                     notifyDisconnected: true,
-                    reason: "camera identifier \(identifierLabel) did not match the \(existingMatch.rawValue) assignment"
+                    reason: "camera identifier \(identifierLabel) conflicts with the assignment"
                 )
             }
             return nil

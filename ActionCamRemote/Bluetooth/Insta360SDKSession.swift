@@ -48,13 +48,15 @@ struct Insta360OneRModeFeedback {
 
     func mode(at now: TimeInterval) -> CaptureMode? {
         guard identityConfirmed, displayMatches, let observation,
-              (0...5).contains(now - observation.time) else { return nil }
+              (0...Insta360SDKSession.statusLifetime).contains(now - observation.time) else { return nil }
         return observation.mode
     }
 }
 
 /// Vendor-independent command safety and confirmation, exercised on the host.
 final class Insta360SDKSession {
+    static let statusLifetime: TimeInterval = 5
+
     private struct Pending {
         var result: CameraCommandResult
         var deadline: TimeInterval
@@ -121,7 +123,7 @@ final class Insta360SDKSession {
         if isBusy {
             reason = "Waiting for the previous SDK command to finish."
         } else {
-            let fresh = statusAt.map { now - $0 <= 5 } == true
+            let fresh = statusAt != nil // tick(at:) has already expired stale observations.
             switch command {
             case .startRecording:
                 reason = fresh && recordingState == .stopped && Self.isVideoMode(currentMode)
@@ -200,7 +202,7 @@ final class Insta360SDKSession {
     }
 
     func tick(at now: TimeInterval) {
-        if let statusAt, now - statusAt > 5 {
+        if let statusAt, now - statusAt > Self.statusLifetime {
             recordingState = .unknown
             currentMode = nil
             self.statusAt = nil

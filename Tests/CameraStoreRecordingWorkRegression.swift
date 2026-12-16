@@ -149,6 +149,7 @@ enum CameraStoreRecordingWorkRegression {
         await waitUntil("Video feedback from the same ONE R must unlock Record") {
             camera(one.id).pendingSDKMode == nil && camera(one.id).primaryRecordCommand == .startRecording
         }
+        precondition(store.cameraDiagnosticDetail(for: camera(one.id))?.contains("confirmed Set Video") == true)
         precondition(commands.modeChanges == 1 && commands.photos == 0 && commands.starts == 0)
 
         let peer = CBCentral()
@@ -157,8 +158,9 @@ enum CameraStoreRecordingWorkRegression {
         await waitUntil("GO Ultra must be connected independently") { camera(go.id).isConnected }
         store.startRecording(camera(go.id))
         await waitUntil("A silent shutter must become visibly unconfirmed", timeout: .seconds(10)) {
-            store.unconfirmedRemoteStartIDs.contains(go.id)
+            store.isCameraStartUnconfirmed(camera(go.id))
         }
+        precondition(store.cameraDiagnosticDetail(for: camera(go.id))?.contains("Start unconfirmed") == true)
         precondition(camera(go.id).recordingState == .unknown)
         precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === peer })
         precondition(manager.updates.filter { $0.data[3] == 0x86 }.map(\.data) == [Insta360RemoteProtocol.shutterCommand])
@@ -166,8 +168,9 @@ enum CameraStoreRecordingWorkRegression {
         let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
         receive(peer, timer)
         await waitUntil("Late GO feedback must clear the warning") {
-            camera(go.id).recordingState == .recording && !store.unconfirmedRemoteStartIDs.contains(go.id)
+            camera(go.id).recordingState == .recording && !store.isCameraStartUnconfirmed(camera(go.id))
         }
+        precondition(store.cameraDiagnosticDetail(for: camera(go.id))?.contains("Start unconfirmed") != true)
         precondition(commands.photos == 0 && commands.starts == 0)
         store.disconnect(camera(one.id))
         store.disconnect(camera(go.id))

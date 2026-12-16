@@ -257,7 +257,9 @@ matching subsequent settings line within five seconds. The two-byte mode
 format is also described in [community remote captures](https://github.com/SchrodiL/insta360-ble-protocol/blob/main/PROTOCOL-DECODED.md).
 Earlier selector evidence is discarded when the SDK accepts a mode change.
 A fresh stopped SDK status is still required. An unambiguous SDK result takes
-priority. Without corroboration the zero pair remains unknown.
+priority. Without corroboration the zero pair remains unknown. This can leave
+both capture actions unavailable on a standalone ONE R that consistently
+reports two zeroes and supplies no display packets.
 
 This uses unsolicited status only when the remote service is already active.
 The ONE R never sends a remote shutter toggle or starts a second connection.

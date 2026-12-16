@@ -306,9 +306,14 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                 let readMode: (Error?, INSCameraOptions?, [NSNumber]?) -> Void = { [weak self] error, options, successTypes in
                     DispatchQueue.main.async {
                         guard let self, self.generation == token else { return }
-                        guard self.session.observationToken == observationToken else {
+                        // Mode reads can take longer than a capture status stays fresh.
+                        // Discard the pair before it can confirm a pending command.
+                        guard self.session.observationToken == observationToken,
+                              self.now - observedAt <= Insta360SDKSession.statusLifetime else {
                             self.queryBeganAt = nil
                             self.nextStatusAt = 0
+                            self.session.tick(at: self.now)
+                            self.publish()
                             return
                         }
                         // The SDK contract says nil error means all requested
@@ -369,8 +374,6 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         session.tick(at: now)
         let accepted = session.observe(state: state, mode: mode, at: observedAt,
             queryCommandID: commandID, queryToken: observationToken)
-        // A slow mode response cannot refresh an old stopped observation.
-        session.tick(at: now)
         guard accepted else { publish(); return }
         lastStatusAt = observedAt
         telemetry.recordingElapsedSeconds = elapsed

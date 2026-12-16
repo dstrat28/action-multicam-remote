@@ -206,6 +206,13 @@ enum Insta360RemoteServiceRegression {
         restored.peripheralManager(restoredManager, willRestoreState: [CBPeripheralManagerRestoredStateServicesKey: [service]])
         restored.requestConnection(cameraID: go, cameraName: name)
         precondition(restored.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        let claimedSerial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+        restored.peripheralManager(restoredManager, didReceiveWrite: [
+            CBATTRequest(central: alias, characteristic: write, offset: 0, value: claimedSerial)
+        ])
+        precondition(restored.resolveConnectionTimeout(cameraID: go) == .waitingForCamera,
+            "A serial packet cannot override a conflicting camera identity from discovery")
         let exact = CBCentral(identifier: go)
         restored.peripheralManager(restoredManager, central: exact, didSubscribeTo: notify)
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
@@ -213,6 +220,16 @@ enum Insta360RemoteServiceRegression {
         precondition(restored.send(.startRecording, to: go, cameraName: name).status == .sent)
         precondition(restoredManager.updates.first?.centrals?.first === exact)
         restored.release(cameraID: go)
+
+        // Exercise restoration through the same routing logic as a live subscription.
+        let restoreExact = Insta360RemoteService()
+        restoreExact.requestConnection(cameraID: go, cameraName: name)
+        let exactManager = CBPeripheralManager.instances.last!
+        notify.subscribedCentrals = [alias, exact]
+        restoreExact.peripheralManager(exactManager, willRestoreState: [CBPeripheralManagerRestoredStateServicesKey: [service]])
+        precondition(restoreExact.send(.startRecording, to: go, cameraName: name).status == .sent)
+        precondition(exactManager.updates.first?.centrals?.first === exact)
+        restoreExact.release(cameraID: go)
 
         // Two pending remotes with rotating UUIDs must not be assigned
         // each other's buttons by subscription order.
@@ -233,6 +250,16 @@ enum Insta360RemoteServiceRegression {
             CBATTRequest(central: alias, characteristic: mixedWrite, offset: 0, value: identifier)
         ])
         precondition(mixed.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
+        precondition(mixed.resolveConnectionTimeout(cameraID: otherID) == .commandReady)
+        let unknown = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("XYZ999".utf8)
+        mixed.peripheralManager(mixedManager, didReceiveWrite: [
+            CBATTRequest(central: alias, characteristic: mixedWrite, offset: 0, value: unknown)
+        ])
+        precondition(mixed.resolveConnectionTimeout(cameraID: otherID) == .waitingForCamera,
+            "A conflicting serial must revoke even a previously verified assignment")
+        mixed.peripheralManager(mixedManager, didReceiveWrite: [
+            CBATTRequest(central: alias, characteristic: mixedWrite, offset: 0, value: identifier)
+        ])
         precondition(mixed.resolveConnectionTimeout(cameraID: otherID) == .commandReady)
         mixed.peripheralManager(mixedManager, central: alias, didUnsubscribeFrom: mixedNotify)
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
