@@ -265,7 +265,7 @@ enum Insta360RemoteServiceRegression {
         let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
         let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
         for restored in [false, true] {
-            for lateSerial in [false, true] {
+            for (lateSerial, reconnect) in [(false, false), (true, false), (false, true)] {
                 let remote = Insta360RemoteService()
                 let first = CBCentral(), second = CBCentral()
                 let alias = DiscoveredCamera(id: first.identifier, name: firstName, brand: .insta360,
@@ -309,6 +309,28 @@ enum Insta360RemoteServiceRegression {
                 receive(second, timer)
                 precondition(remote.send(.stopRecording, to: firstID, cameraName: firstName).status == .skipped)
                 receive(first, timer)
+                if reconnect {
+                    let secondSession = remote.commandSessionID(for: secondID)
+                    if restored {
+                        manager.acceptsUpdates = false
+                        precondition(remote.send(.stopRecording, to: secondID, cameraName: secondName).status == .queued)
+                    }
+                    remote.peripheralManager(manager, central: first, didUnsubscribeFrom: notify)
+                    remote.requestConnection(cameraID: firstID, cameraName: firstName)
+                    remote.peripheralManager(manager, central: second, didSubscribeTo: notify)
+                    precondition(secondSession != nil && remote.commandSessionID(for: secondID) == secondSession,
+                        "Reconnecting the first camera must preserve the other camera's controls")
+                    precondition(remote.send(.stopRecording, to: firstID, cameraName: firstName).status == .skipped)
+                    if restored {
+                        manager.acceptsUpdates = true
+                        remote.peripheralManagerIsReady(toUpdateSubscribers: manager)
+                    } else {
+                        precondition(remote.send(.stopRecording, to: secondID, cameraName: secondName).status == .sent)
+                    }
+                    precondition(manager.updates.map { $0.data[4] } == [0, 0, 2])
+                    precondition(manager.updates.last?.centrals?.count == 1 && manager.updates.last?.centrals?.first === second)
+                    continue
+                }
                 precondition(remote.send(.stopRecording, to: secondID, cameraName: secondName).status == .sent)
                 precondition(remote.send(.stopRecording, to: firstID, cameraName: firstName).status == .sent)
                 precondition(manager.updates.map { $0.data[4] } == [0, 0, 2, 2])

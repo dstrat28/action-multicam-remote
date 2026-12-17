@@ -492,7 +492,7 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
             return
         }
         if let match = assignmentMatchByCentralID.removeValue(forKey: central.identifier),
-           match != .requestOrderFallback {
+           match != .requestOrderFallback || isUniquelyNamedGoUltra(central.identifier, for: cameraID) {
             for remaining in subscribers.keys {
                 excludedFallbacksByPeer[remaining, default: []].insert(cameraID)
             }
@@ -683,6 +683,16 @@ private extension Insta360RemoteService {
     func canMatchByFallback(_ peer: UUID, cameraID: UUID) -> Bool {
         excludedFallbacksByPeer[peer]?.contains(cameraID) != true
             && canRepresent(knownCameraForPeer?(peer), requestedID: cameraID)
+    }
+
+    // A GO Ultra identified by its full name still has a fallback assignment.
+    // Keep other subscribers from inheriting it when it leaves.
+    func isUniquelyNamedGoUltra(_ peer: UUID, for cameraID: UUID) -> Bool {
+        guard let camera = knownCameraForPeer?(peer), camera.model == .insta360GoUltra,
+              Insta360CameraNameClassifier.isCredibleCameraName(camera.name),
+              let name = cameraNamesByID[cameraID], Insta360CameraNameClassifier.isCredibleCameraName(name)
+        else { return false }
+        return uniqueGoUltraPeer(for: cameraID, including: peer) == peer
     }
 
     // One requested camera can still have several possible subscribers.
