@@ -979,6 +979,7 @@ struct DiscoveredCamera: Identifiable, Equatable, Codable {
     var insta360UsesGPSRemoteFallback: Bool? = nil
     // Connection-scoped; cleared before saving paired cameras.
     var insta360UsesSDK: Bool? = nil
+    var pendingSDKMode: CaptureMode? = nil
 
     var isSupportedByApp: Bool {
         unsupportedReason == nil
@@ -1304,6 +1305,7 @@ struct DiscoveredCamera: Identifiable, Equatable, Codable {
     var canSwitchToVideoMode: Bool {
         isPaired
             && isConnected
+            && pendingSDKMode == nil
             && capabilities.contains(.mode)
             && availableCaptureModes.contains(.video)
             && currentMode != .video
@@ -1355,6 +1357,7 @@ struct DiscoveredCamera: Identifiable, Equatable, Codable {
     var canSwitchCaptureMode: Bool {
         isPaired
             && isConnected
+            && pendingSDKMode == nil
             && availableCaptureModes.count > 1
             && recordingState != .recording
             && recordingState != .starting
@@ -1745,6 +1748,7 @@ enum CameraDiscoveryPolicy {
 struct CameraStatusUpdate: Equatable {
     var recordingState: CameraRecordingState? = nil
     var currentMode: CaptureMode? = nil
+    var pendingSDKMode: CaptureMode? = nil
     var telemetry: CameraTelemetry? = nil
     var model: CameraModel? = nil
     var hardwareIdentifier: CameraHardwareIdentifier? = nil

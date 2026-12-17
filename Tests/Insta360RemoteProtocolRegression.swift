@@ -155,43 +155,6 @@ enum Insta360RemoteProtocolRegression {
             Insta360RemoteAssignmentMatch.exactPeerIdentifier.authorityRank
                 > Insta360RemoteAssignmentMatch.requestOrderFallback.authorityRank
         )
-        precondition(
-            Insta360RemoteAssignmentStrategy.assignment(
-                peerIdentifier: secondCameraID,
-                requestedCameraIDs: [firstCameraID, secondCameraID],
-                assignedCameraIDs: []
-            ) == Insta360RemoteAssignment(cameraID: secondCameraID, match: .exactPeerIdentifier)
-        )
-        precondition(
-            Insta360RemoteAssignmentStrategy.assignment(
-                peerIdentifier: UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
-                requestedCameraIDs: [firstCameraID, secondCameraID],
-                assignedCameraIDs: [firstCameraID]
-            ) == Insta360RemoteAssignment(cameraID: secondCameraID, match: .requestOrderFallback)
-        )
-        precondition(
-            Insta360RemoteAssignmentStrategy.assignment(
-                peerIdentifier: firstCameraID,
-                requestedCameraIDs: [firstCameraID],
-                assignedCameraIDs: [firstCameraID]
-            ) == nil
-        )
-
-        let unmatchedPeerID = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
-        let restoredAssignments = Insta360RemoteAssignmentStrategy.assignments(
-            peerIdentifiers: [unmatchedPeerID, firstCameraID, secondCameraID],
-            requestedCameraIDs: [firstCameraID, secondCameraID],
-            assignedCameraIDs: []
-        )
-        precondition(
-            restoredAssignments[firstCameraID]
-                == Insta360RemoteAssignment(cameraID: firstCameraID, match: .exactPeerIdentifier)
-        )
-        precondition(
-            restoredAssignments[secondCameraID]
-                == Insta360RemoteAssignment(cameraID: secondCameraID, match: .exactPeerIdentifier)
-        )
-        precondition(restoredAssignments[unmatchedPeerID] == nil)
 
         precondition(
             Insta360RemoteProtocol.shutterCommand

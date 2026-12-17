@@ -1,7 +1,68 @@
 import Foundation
 
+/// ONE R can send a mode frame just before its serial on the remote service.
+/// Only the two normal mode frames seen alongside the corresponding 5.7K
+/// and 18MP display messages qualify. Never interpret battery or preview data.
+struct Insta360OneRModeFeedback {
+    private var identityConfirmed = false
+    private var hasReceivedSelector = false
+    private var observation: (mode: CaptureMode, time: TimeInterval)?
+    private var displayMatches = false
+
+    mutating func receive(_ data: Data, cameraName: String, at now: TimeInterval) {
+        if let identifier = Insta360RemoteProtocol.cameraIdentifier(from: data) {
+            identityConfirmed = Insta360CameraNameClassifier.isCredibleCameraName(cameraName)
+                && identifier == Insta360RemoteProtocol.wakeIdentifier(from: cameraName)
+            if !identityConfirmed { observation = nil }
+            return
+        }
+        if data.count == 11, data.starts(with: [0xFE, 0xEF, 0xFE, 0x02, 0x00, 0x05, 0x00, 0x28, 0x17]) {
+            hasReceivedSelector = true
+            displayMatches = false
+            switch Array(data.suffix(2)) {
+            case [0x01, 0x60]: observation = (.video, now)
+            case [0x01, 0x70]: observation = (.photo, now)
+            default: observation = nil
+            }
+            return
+        }
+        // The selector can describe a preview. Also require a complete,
+        // subsequent settings line, not a timer or a remaining-capacity line.
+        guard let observation, data.count > 10,
+              data.starts(with: [0xFE, 0xEF, 0xFE, 0x10, 0x81]),
+              data[data.startIndex + 8] == 0x5E, data[data.startIndex + 9] == 0 else { return }
+        displayMatches = false
+        guard Int(data[data.startIndex + 5]) == data.count - 6,
+              let text = String(data: data.dropFirst(10), encoding: .ascii) else { return }
+        let fields = text.split(separator: "|", omittingEmptySubsequences: false)
+        guard fields.count == 2, let resolution = fields[0].split(separator: " ").first else { return }
+        switch observation.mode {
+        case .video:
+            displayMatches = resolution.hasSuffix("K") && (Double(resolution.dropLast()) ?? 0) > 0
+                && (Int(fields[1]) ?? 0) > 0
+        case .photo:
+            displayMatches = resolution.hasSuffix("MP") && (Int(resolution.dropLast(2)) ?? 0) > 0
+        default: break
+        }
+    }
+
+    mutating func invalidateMode() { observation = nil }
+
+    func modeForZeroPair(at now: TimeInterval) -> CaptureMode? {
+        // A standalone ONE R may never send remote display packets. Preserve
+        // SDK Photo priority until a selector arrives. Once seen, stale or
+        // conflicting display data must leave the shutter unavailable.
+        guard hasReceivedSelector else { return .photo }
+        guard identityConfirmed, displayMatches, let observation,
+              (0...Insta360SDKSession.statusLifetime).contains(now - observation.time) else { return nil }
+        return observation.mode
+    }
+}
+
 /// Vendor-independent command safety and confirmation, exercised on the host.
 final class Insta360SDKSession {
+    static let statusLifetime: TimeInterval = 5
+
     private struct Pending {
         var result: CameraCommandResult
         var deadline: TimeInterval
@@ -17,7 +78,13 @@ final class Insta360SDKSession {
     private var pending: Pending?
     private(set) var observationToken = UUID()
     var pendingID: UUID? { pending?.result.id }
+    var pendingMode: CaptureMode? {
+        guard case let .setMode(mode) = pending?.result.command else { return nil }
+        return mode
+    }
     var isBusy: Bool { pending != nil }
+
+    func invalidateMode() { currentMode = nil }
 
     init(cameraID: UUID, cameraName: String) {
         self.cameraID = cameraID
@@ -62,7 +129,7 @@ final class Insta360SDKSession {
         if isBusy {
             reason = "Waiting for the previous SDK command to finish."
         } else {
-            let fresh = statusAt.map { now - $0 <= 5 } == true
+            let fresh = statusAt != nil // tick(at:) has already expired stale observations.
             switch command {
             case .startRecording:
                 reason = fresh && recordingState == .stopped && Self.isVideoMode(currentMode)
@@ -141,7 +208,7 @@ final class Insta360SDKSession {
     }
 
     func tick(at now: TimeInterval) {
-        if let statusAt, now - statusAt > 5 {
+        if let statusAt, now - statusAt > Self.statusLifetime {
             recordingState = .unknown
             currentMode = nil
             self.statusAt = nil

@@ -91,7 +91,7 @@ struct CameraRowView: View {
     }
 
     private var rowStroke: Color {
-        if store.isCameraStopUnconfirmed(camera) {
+        if hasCaptureWarning {
             return Color.acrWarning.opacity(0.48)
         }
         if showsRecordingStatus {
@@ -206,8 +206,12 @@ struct CameraRowView: View {
         }
     }
 
+    private var hasCaptureWarning: Bool {
+        store.isCameraStopUnconfirmed(camera) || store.isCameraStartUnconfirmed(camera)
+    }
+
     private var connectionIndicatorColor: Color {
-        if store.isCameraStopUnconfirmed(camera) {
+        if hasCaptureWarning {
             return .acrWarning
         }
         if showsRecordingStatus {
@@ -236,6 +240,9 @@ struct CameraRowView: View {
         if store.isCameraStopUnconfirmed(camera) {
             return "Stop not confirmed"
         }
+        if store.isCameraStartUnconfirmed(camera) {
+            return "Start unconfirmed"
+        }
         if showsRecordingStatus {
             return "Recording"
         }
@@ -250,7 +257,7 @@ struct CameraRowView: View {
     }
 
     private var connectionTextColor: Color {
-        if store.isCameraStopUnconfirmed(camera) {
+        if hasCaptureWarning {
             return .acrWarning
         }
         return showsRecordingStatus ? .acrRecord : .acrMutedText
@@ -272,13 +279,14 @@ struct CameraRowView: View {
                                 presets: selectableGoProPresets,
                                 activePresetID: camera.activeGoProPresetID,
                                 selectedMode: displayedCaptureMode,
+                                modeTitle: captureModeTitle(for: displayedCaptureMode),
                                 isEnabled: camera.canSwitchCaptureMode
                             ),
                             onSelectMode: { mode in
                                 guard let current = store.cameras.first(where: { $0.id == camera.id }),
                                       current.canSwitchCaptureMode,
                                       mode != (pendingCaptureMode ?? current.currentMode) else { return }
-                                setPendingCaptureMode(mode)
+                                if current.insta360UsesSDK != true { setPendingCaptureMode(mode) }
                                 store.switchMode(mode, for: current)
                             },
                             onSelectPreset: { preset in
@@ -310,6 +318,11 @@ struct CameraRowView: View {
         }
     }
 
+    private func captureModeTitle(for mode: CaptureMode?) -> String {
+        if camera.pendingSDKMode != nil { return "Switching…" }
+        return activeGoProPreset?.name ?? mode?.displayName(for: camera.model) ?? "Choose Mode"
+    }
+
     private func captureModeLabel(
         for mode: CaptureMode? = nil,
         showsChevron: Bool
@@ -321,7 +334,7 @@ struct CameraRowView: View {
                 .foregroundStyle(Color.acrAvailable)
                 .accessibilityHidden(showsChevron)
 
-            Text(activeGoProPreset?.name ?? resolvedMode?.displayName(for: camera.model) ?? "Choose Mode")
+            Text(captureModeTitle(for: resolvedMode))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.acrInk)
                 .lineLimit(1)
@@ -647,6 +660,7 @@ private struct CameraCaptureModeMenu: UIViewRepresentable {
         let presets: [GoProPreset]
         let activePresetID: UInt32?
         let selectedMode: CaptureMode?
+        let modeTitle: String
         let isEnabled: Bool
     }
 
@@ -670,6 +684,7 @@ private struct CameraCaptureModeMenu: UIViewRepresentable {
         coordinator.onSelectPreset = onSelectPreset
         button.isEnabled = configuration.isEnabled
         button.accessibilityLabel = "Capture mode for \(configuration.displayName)"
+        button.accessibilityValue = configuration.modeTitle
         button.accessibilityHint = "Changes the capture mode or camera preset"
 
         guard coordinator.configuration != configuration else { return }

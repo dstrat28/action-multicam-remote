@@ -86,6 +86,8 @@ enum CameraStoreRecordingWorkRegression {
         store.disconnect(store.cameras[0])
         await waitUntil("Disconnect must permit discovery again") { store.isScanning }
         await checkPreservedSDKModes(store)
+        await checkMixedInsta360Connections()
+        await checkDelayedRemoteStart()
         await checkInsta360DiscoveryRecovery(name: "X3 ABC123", model: .insta360X3, shortenedName: "X3")
         await checkInsta360DiscoveryRecovery(name: "GO 3S ABC123", model: .insta360Go3S, shortenedName: "GO 3")
         await checkNewerInsta360IdentitySurvivesWeakScan()
@@ -101,6 +103,148 @@ enum CameraStoreRecordingWorkRegression {
         await checkDJIStopRecovery(.cameraRestarted)
         await checkDJIStopRecovery(.reconnectTimeout)
         print("Store recording-work checks passed: SDK mode preservation, quick transitions, pairing, discovery, disconnect and Watch reconnect.")
+    }
+
+    private static func checkDelayedRemoteStart() async {
+        let store = CameraStore(demoMode: true)
+        store.isDemoMode = false
+        let go = DiscoveredCamera(id: UUID(), name: "GO Ultra DEF456", brand: .insta360, model: .insta360GoUltra,
+            rssi: -40, capabilities: [.record, .status], connectionState: .discovered,
+            recordingState: .unknown, isPaired: true, isSelected: true, lastSeen: Date())
+        store.cameras = [go]
+        store.connect(go)
+        let manager = CBPeripheralManager.instances.last!
+        let remote = manager.delegate as! Insta360RemoteService
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        let first = CBCentral(), exact = CBCentral(identifier: go.id)
+        func subscribe(_ peer: CBCentral) async {
+            remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+            await waitUntil("A new remote session must start without the old shutter intent") {
+                store.cameras[0].isConnected && store.cameras[0].recordingState == .unknown
+            }
+        }
+        await subscribe(first)
+        store.startRecording(store.cameras[0])
+        await subscribe(exact)
+        try? await Task.sleep(for: .seconds(2))
+        precondition(manager.updates.isEmpty, "A delayed shutter must not move to a replacement peer")
+
+        store.startRecording(store.cameras[0])
+        store.disconnect(store.cameras[0])
+        store.connectAvailableCamera(store.cameras[0])
+        await waitUntil("Reconnect must reuse the physical link") { store.cameras[0].isConnected }
+        try? await Task.sleep(for: .seconds(2))
+        precondition(manager.updates.isEmpty, "Manual disconnect must cancel the delayed shutter")
+
+        store.startScanning()
+        store.startRecording(store.cameras[0])
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        remote.peripheralManager(manager, didReceiveWrite: [
+            CBATTRequest(central: exact, characteristic: write, offset: 0, value: timer)
+        ])
+        await waitUntil("An early timer must settle Start and permit discovery to pause") {
+            store.cameras[0].recordingState == .recording && !store.isScanning
+        }
+        remote.peripheralManager(manager, central: exact, didUnsubscribeFrom: notify)
+        await waitUntil("The recording peer must disconnect") { !store.cameras[0].isConnected }
+        await subscribe(exact)
+        try? await Task.sleep(for: .seconds(2))
+        precondition(manager.updates.isEmpty, "Never replay a Start already satisfied by a camera timer")
+
+        store.startRecording(store.cameras[0])
+        remote.reconcileKnownSessions()
+        await waitUntil("A duplicate connection report must preserve the current Start") { !manager.updates.isEmpty }
+        precondition(manager.updates.map(\.data) == [Insta360RemoteProtocol.shutterCommand])
+        precondition(manager.updates[0].centrals?.first === exact)
+        store.disconnect(store.cameras[0])
+    }
+
+    private static func checkMixedInsta360Connections() async {
+        let store = CameraStore(demoMode: true)
+        store.isDemoMode = false
+        let one = DiscoveredCamera(id: UUID(), name: "ONE R ABC123", brand: .insta360, model: .insta360OneR,
+            rssi: -40, capabilities: [.record, .mode, .status], connectionState: .discovered,
+            recordingState: .unknown, isPaired: true, isSelected: false, lastSeen: Date())
+        let go = DiscoveredCamera(id: UUID(), name: "GO Ultra DEF456", brand: .insta360, model: .insta360GoUltra,
+            rssi: -40, capabilities: [.record, .status], connectionState: .discovered,
+            recordingState: .unknown, isPaired: true, isSelected: true, lastSeen: Date())
+        store.cameras = [one, go]
+        func camera(_ id: UUID) -> DiscoveredCamera { store.cameras.first { $0.id == id }! }
+        store.connect(go)
+        let manager = CBPeripheralManager.instances.last!
+        let remote = manager.delegate as! Insta360RemoteService
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let sdkPeer = CBCentral(identifier: one.id)
+        func receive(_ peer: CBCentral, _ data: Data) {
+            let request = CBATTRequest(central: peer, characteristic: write, offset: 0, value: data)
+            remote.peripheralManager(manager, didReceiveWrite: [request])
+            precondition(manager.responses.last?.result == .success)
+        }
+        store.connect(one)
+        let commands = INSBluetoothManager.instances.last!.commands
+        commands.options.photoSubMode = 0
+        commands.options.videoSubMode = 100
+        commands.appliesModeChanges = false
+        await waitUntil("ONE R must be on the SDK") { camera(one.id).currentMode == .photo }
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 2, 0x81, 5, 0, 0, 0x48, 10, 0x60]))
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8))
+        remote.peripheralManager(manager, central: sdkPeer, didSubscribeTo: notify)
+        precondition(remote.resolveConnectionTimeout(cameraID: go.id) == .waitingForCamera)
+        store.switchMode(.video, for: camera(one.id))
+        await waitUntil("The SDK pending state must reach the row") { camera(one.id).pendingSDKMode == .video }
+        let pending = camera(one.id)
+        precondition(pending.primaryRecordCommand == nil && !pending.canSwitchCaptureMode && !pending.isReadyForMulticamStart)
+        await waitUntil("The SDK must have accepted Video") { store.eventLog.contains { $0.contains("Set Video: SDK accepted") } }
+        commands.options.videoSubMode = 0
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x60]))
+        receive(sdkPeer, Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8))
+        await waitUntil("Video feedback from the same ONE R must unlock Record") {
+            camera(one.id).pendingSDKMode == nil && camera(one.id).primaryRecordCommand == .startRecording
+        }
+        precondition(store.cameraDiagnosticDetail(for: camera(one.id))?.contains("confirmed Set Video") == true)
+        precondition(commands.modeChanges == 1 && commands.photos == 0 && commands.starts == 0)
+
+        let peer = CBCentral()
+        peer.maximumUpdateValueLength = 509
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        await waitUntil("GO Ultra must be connected independently") { camera(go.id).isConnected }
+        store.startRecording(camera(go.id))
+        await waitUntil("A silent shutter must become visibly unconfirmed", timeout: .seconds(10)) {
+            store.isCameraStartUnconfirmed(camera(go.id))
+        }
+        precondition(store.cameraDiagnosticDetail(for: camera(go.id))?.contains("Start unconfirmed") == true)
+        precondition(camera(go.id).recordingState == .unknown)
+        precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === peer })
+        precondition(manager.updates.map(\.data) == [Insta360RemoteProtocol.shutterCommand],
+            "Only the requested shutter should be sent while awaiting timer feedback")
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        receive(peer, timer)
+        await waitUntil("Late GO feedback must clear the warning") {
+            camera(go.id).recordingState == .recording && !store.isCameraStartUnconfirmed(camera(go.id))
+        }
+        precondition(store.cameraDiagnosticDetail(for: camera(go.id))?.contains("Start unconfirmed") != true)
+        precondition(commands.photos == 0 && commands.starts == 0)
+        store.disconnect(camera(one.id))
+        store.disconnect(camera(go.id))
+        store.resumeCameraConnections()
+        await Task.yield()
+        precondition(!camera(go.id).isConnected)
+        store.connectAvailableCamera(camera(go.id))
+        await waitUntil("Reconnect must reuse a subscribed remote and preserve a fresh timer") {
+            camera(go.id).isConnected && camera(go.id).primaryRecordCommand == .stopRecording
+        }
+        remote.peripheralManager(manager, central: peer, didUnsubscribeFrom: notify)
+        await waitUntil("Remote link must close") { !camera(go.id).isConnected }
+        store.remove(camera(go.id))
+        remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+        precondition(remote.resolveConnectionTimeout(cameraID: go.id) == .waitingForCamera,
+            "A forgotten camera must not reclaim the remote")
     }
 
     private static func checkWatchCameraReconnect() async {

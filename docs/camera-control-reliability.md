@@ -120,7 +120,17 @@ explicit capture commands verified against published examples. Other models use
 GPS Remote emulation. GPS Remote button sequences start at zero per connection,
 advance by two, wrap at 256, and advance only after CoreBluetooth accepts a
 notification. A backpressured command therefore retains the correct sequence.
-Counters are separate for every camera and reset when its session is replaced.
+Each Bluetooth peer keeps its own counter and shutter cooldown until its
+physical subscription ends. A recording timer received before identification
+or before the command channel opens still counts for that peer.
+Repeated subscription callbacks preserve pending commands and cooldowns.
+A Start waiting for the multicam delay belongs to its original remote session.
+A recording timer satisfies it immediately. Losing or replacing that session
+cancels the delayed shutter, even if the next peer connects immediately.
+Disconnect discards queued buttons and keeps the camera
+disconnected when Multicam returns to the foreground. If the physical link
+is still open, Connect reuses it and preserves the counter and cooldown.
+Removing a saved camera cancels its outstanding remote request even when offline.
 After a shutter press, further shutter commands wait for feedback. A trailing recording timer does not reopen Stop during that window: a second Stop toggle could restart recording. Silence returns the state to unknown rather than claiming the camera stopped.
 
 The Stop feedback cooldown lasts five seconds. Trailing timers do not extend it
@@ -144,9 +154,25 @@ its underlying recording state remains unknown. Missing confirmation adds no new
 recording lockout.
 
 The sequence behavior comes from [physical X4 remote observations](https://github.com/TheAngryRaven/insta360-ble-gps-spec/blob/7964f1133e5d0f2c7eb73aaaaf5d6ebdd2127199/README.md).
-Applicability to other GPS Remote models is inferred from the shared packet
-format, not verified on those cameras. The proposed continuous GPS liveness
-stream is not implemented; its necessity is not established across models.
+Multicam sends the existing shutter packet on request. It does not send
+a continuous GPS stream to the GO Ultra. The report did not establish
+a need for one.
+
+If no timer arrives during the feedback window, the app shows
+**Start unconfirmed**. Check the camera before pressing Record again
+because a second toggle could stop it.
+
+The remote service checks incoming peer IDs against discovered cameras
+during subscription, restoration and serial identification. SDK and
+direct-control cameras are excluded from GPS Remote assignment. A conflicting
+model, serial or route releases the assignment and discards queued commands.
+If several cameras could match and one is a GO Ultra, the app waits for
+the peer to identify itself. For both live and restored connections, one
+eligible peer for one GO Ultra can receive a provisional assignment. A new
+subscriber or a later advertisement can change that match. A unique matching
+camera name and serial take priority. If the choice is ambiguous, the app
+waits for identification. It discards queued commands when the match changes.
+A successful BLE write alone cannot identify the camera or confirm recording.
 
 Multicam has not been tested on Insta360 hardware. Host checks replay documented
 packets and exercise parser boundaries, command correlation, timeouts, fallback
@@ -160,15 +186,19 @@ video family. Start preserves the camera-selected video submode; normal Video
 or Photo is written only when explicitly selected in the mode menu. Other active
 video submodes are displayed as `Camera Video` without guessing a vendor name.
 Only defined SDK video submodes (0 through 15) qualify. Photo, undefined,
-inactive, and incomplete mode reports block video Start. Mode readback follows
-the vendor example's Photo-first priority, so `(0, 0)` reports Photo and blocks
-video Start. Both mode fields must be returned successfully. When active video
-status conflicts with Photo readback, the mode is cleared and recording status
-is retained so Stop remains available. Command confirmation lasts up to 25
-seconds, and 30 seconds without valid status closes the session. ACK means
-acceptance, not confirmed recording state. SDK-enabled
-builds select the SDK automatically for compatible models. Active links retain
-their backend until reconnect; failures never trigger a legacy shutter action.
+inactive, and incomplete mode reports block video Start. Mode readback normally
+follows the vendor's Photo-first priority. Both SDK fields must succeed.
+For the ONE R exception see [mode confirmation](insta360-sdk-prototype.md#one-r-mode-confirmation).
+While an SDK mode change is pending the shutter cannot initiate a capture.
+Mode replies that arrive more than five seconds after the capture status
+are discarded. The next poll requests fresh status without resending the command.
+When active video status conflicts with Photo readback, the app clears the
+mode and retains recording status so Stop remains available. The app waits
+up to 25 seconds for command confirmation and closes the session after 30
+seconds without valid status. An acknowledgment alone cannot confirm recording.
+SDK-enabled builds select the SDK automatically for compatible models. Active
+links retain their backend until reconnect. Failures never trigger a legacy
+shutter action.
 
 Established SDK recording continues capture-status polling without rereading
 Photo/Video mode on every cycle. Transitions, stale/unknown state and pending

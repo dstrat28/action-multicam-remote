@@ -54,14 +54,15 @@ final class Insta360RemoteService: NSObject {
     private var cameraIDByCentralID: [UUID: UUID] = [:]
     private var assignmentMatchByCentralID: [UUID: Insta360RemoteAssignmentMatch] = [:]
     private var cameraIdentifierByCentralID: [UUID: Data] = [:]
-    private var restoredCentralsByID: [UUID: CBCentral] = [:]
-    private var subscribedCentralIDs: Set<UUID> = []
+    private var subscribers: [UUID: CBCentral] = [:]
     private var lastActivityByCentralID: [UUID: Date] = [:]
     private var lastLoggedWriteByCentralID: [UUID: [Data: Date]] = [:]
     private var reportedActiveCameraIDs: Set<UUID> = []
-    private var recordingStatusByCameraID: [UUID: Insta360RemoteRecordingStatus] = [:]
+    // A provisional assignment can change while the physical link stays
+    // open. Never transfer a timer or reset a shutter cooldown on reassignment.
+    private var recordingStatusByPeerID: [UUID: Insta360RemoteRecordingStatus] = [:]
     private var sessionIDByCameraID: [UUID: UUID] = [:]
-    private var buttonSequenceByCameraID: [UUID: Insta360RemoteButtonSequence] = [:]
+    private var buttonSequenceByPeerID: [UUID: Insta360RemoteButtonSequence] = [:]
     private var pendingCommands = Insta360RemoteCommandQueue()
     private var statusTimer: Timer?
     private var wakeTimer: Timer?
@@ -74,6 +75,8 @@ final class Insta360RemoteService: NSObject {
     private var shouldReplaceRestoredWakeAdvertisement = false
 
     var onEvent: ((Insta360RemoteEvent) -> Void)?
+    var knownCameraForPeer: ((UUID) -> DiscoveredCamera?)?
+    var onOneRStatus: ((UUID, Data) -> Void)?
 
     override init() {
         super.init()
@@ -88,20 +91,21 @@ final class Insta360RemoteService: NSObject {
         peripheralManager.state
     }
 
+    func commandSessionID(for cameraID: UUID) -> UUID? {
+        sessionIDByCameraID[cameraID]
+    }
+
     func requestConnection(cameraID: UUID, cameraName: String) {
         cameraNamesByID[cameraID] = cameraName
         if !requestedCameraIDs.contains(cameraID) {
             requestedCameraIDs.append(cameraID)
         }
-        reconcileRestoredSubscriptions()
-        if let central = centralByCameraID[cameraID],
-           subscribedCentralIDs.contains(central.identifier) {
-            if sessionIDByCameraID[cameraID] == nil {
-                beginCommandSession(for: cameraID)
-            }
+        if sessionIDByCameraID[cameraID] != nil {
             onEvent?(.cameraConnected(cameraID))
             return
         }
+        reconcileSubscriptions()
+        if sessionIDByCameraID[cameraID] != nil { return }
         if let central = centralByCameraID[cameraID],
            Insta360RemoteSessionPolicy.timeoutDisposition(
                hasAssignedCentral: true,
@@ -117,8 +121,27 @@ final class Insta360RemoteService: NSObject {
         onEvent?(.log("\(cameraName): waiting for the camera to connect to the Insta360 GPS Remote service."))
     }
 
+    // A camera using the SDK can also write to our advertised remote. Its
+    // CoreBluetooth ID must never consume another camera's remote request.
+    func reconcileDiscoveredPeer(_ camera: DiscoveredCamera) {
+        if let assignedID = cameraIDByCentralID[camera.id],
+           let central = centralByCameraID[assignedID],
+           !canRepresent(camera, requestedID: assignedID) {
+            unassign(central, from: assignedID,
+                     reason: "discovery identified a different camera or control route")
+        }
+        // The first identifying advertisement can arrive after CE82 opens.
+        if subscribers[camera.id] != nil, cameraIDByCentralID[camera.id] == nil,
+           camera.model == .insta360GoUltra, Insta360CameraNameClassifier.isCredibleCameraName(camera.name) {
+            reconcileSubscriptions()
+        }
+    }
+
     func release(cameraID: UUID) {
         requestedCameraIDs.removeAll { $0 == cameraID }
+        // A physical subscription can outlive a user disconnect. Discard
+        // queued commands but keep the button counter and cooldown until
+        // that subscription actually ends.
         clearCommandSession(for: cameraID)
         if pendingWake?.cameraID == cameraID || activeWake?.cameraID == cameraID {
             cancelWakeAndResumeRemoteAdvertising()
@@ -135,6 +158,10 @@ final class Insta360RemoteService: NSObject {
 
     @discardableResult
     func wake(cameraID: UUID, cameraName: String) -> Bool {
+        if subscribedCentral(for: cameraID) != nil {
+            requestConnection(cameraID: cameraID, cameraName: cameraName)
+            return true
+        }
         guard let beaconUUID = Insta360RemoteProtocol.wakeBeaconUUID(from: cameraName) else {
             onEvent?(.log(
                 "\(cameraName): cannot build an Insta360 wake advertisement without a six-character camera identifier."
@@ -153,8 +180,8 @@ final class Insta360RemoteService: NSObject {
     }
 
     func reconcileKnownSessions() {
-        for (cameraID, central) in centralByCameraID {
-            if subscribedCentralIDs.contains(central.identifier) {
+        for (cameraID, central) in centralByCameraID where requestedCameraIDs.contains(cameraID) {
+            if subscribers[central.identifier] != nil {
                 onEvent?(.cameraConnected(cameraID))
             } else if Insta360RemoteSessionPolicy.timeoutDisposition(
                 hasAssignedCentral: true,
@@ -171,10 +198,11 @@ final class Insta360RemoteService: NSObject {
         cameraID: UUID,
         now: Date = Date()
     ) -> Insta360RemoteSessionTimeoutDisposition {
+        guard requestedCameraIDs.contains(cameraID) else { return .waitingForCamera }
         let central = centralByCameraID[cameraID]
         let disposition = Insta360RemoteSessionPolicy.timeoutDisposition(
             hasAssignedCentral: central != nil,
-            isSubscribed: central.map { subscribedCentralIDs.contains($0.identifier) } ?? false,
+            isSubscribed: subscribedCentral(for: cameraID) != nil,
             lastActivity: central.flatMap { lastActivityByCentralID[$0.identifier] },
             now: now
         )
@@ -197,6 +225,7 @@ final class Insta360RemoteService: NSObject {
             lastActivityByCentralID.removeValue(forKey: central.identifier)
             lastLoggedWriteByCentralID.removeValue(forKey: central.identifier)
             reportedActiveCameraIDs.remove(cameraID)
+            recordingStatusByPeerID.removeValue(forKey: central.identifier)
             clearCommandSession(for: cameraID)
             let name = cameraNamesByID[cameraID] ?? "Insta360 camera"
             onEvent?(.log(
@@ -212,10 +241,7 @@ final class Insta360RemoteService: NSObject {
 
     func send(_ command: CameraCommand, to cameraID: UUID, cameraName: String) -> CameraCommandResult {
         expireRecordingTimers()
-        guard let central = centralByCameraID[cameraID],
-              requestedCameraIDs.contains(cameraID),
-              sessionIDByCameraID[cameraID] != nil,
-              subscribedCentralIDs.contains(central.identifier) else {
+        guard sessionIDByCameraID[cameraID] != nil, let central = subscribedCentral(for: cameraID) else {
             return result(
                 cameraID: cameraID,
                 cameraName: cameraName,
@@ -272,7 +298,7 @@ final class Insta360RemoteService: NSObject {
         for pending in pendingCommands.remove(for: cameraID) {
             completeQueuedCommand(pending, status: .skipped, message: "A newer Insta360 command replaced the queued command.")
         }
-        if let reason = recordingStatusByCameraID[cameraID]?.rejectionReason(for: command) {
+        if let reason = recordingStatusByPeerID[central.identifier]?.rejectionReason(for: command) {
             return result(cameraID: cameraID, cameraName: cameraName, command: command, status: .skipped, message: reason)
         }
 
@@ -380,12 +406,11 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
 
         let now = Date()
         for central in restoredCentrals {
-            restoredCentralsByID[central.identifier] = central
-            subscribedCentralIDs.insert(central.identifier)
+            subscribers[central.identifier] = central
             lastActivityByCentralID[central.identifier] = now
             onEvent?(.log("Restored Insta360 peer \(peerLabel(central.identifier)) CE82 subscription."))
         }
-        reconcileRestoredSubscriptions()
+        reconcileSubscriptions()
         if !restoredCentrals.isEmpty {
             startStatusTimerIfNeeded()
         }
@@ -441,16 +466,9 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
             "Insta360 peer \(peerLabel(central.identifier)) subscribed to CE82 notifications "
                 + "(maximum update \(central.maximumUpdateValueLength) bytes)."
         ))
-        subscribedCentralIDs.insert(central.identifier)
+        subscribers[central.identifier] = central
         lastActivityByCentralID[central.identifier] = Date()
-        guard let cameraID = assignCameraIfNeeded(central, interaction: "CE82 notification subscription") else { return }
-        beginCommandSession(for: cameraID)
-        reportedActiveCameraIDs.remove(cameraID)
-        let name = cameraNamesByID[cameraID] ?? "Insta360 camera"
-        onEvent?(.log("\(name): subscribed to Insta360 GPS Remote notifications."))
-        onEvent?(.cameraConnected(cameraID))
-        startStatusTimerIfNeeded()
-        startAdvertising()
+        reconcileSubscriptions()
     }
 
     func peripheralManager(
@@ -463,8 +481,9 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
         }
         let peer = peerLabel(central.identifier)
         onEvent?(.log("Insta360 peer \(peer) unsubscribed from CE82 notifications."))
-        restoredCentralsByID.removeValue(forKey: central.identifier)
-        subscribedCentralIDs.remove(central.identifier)
+        subscribers.removeValue(forKey: central.identifier)
+        buttonSequenceByPeerID.removeValue(forKey: central.identifier)
+        recordingStatusByPeerID.removeValue(forKey: central.identifier)
         lastActivityByCentralID.removeValue(forKey: central.identifier)
         lastLoggedWriteByCentralID.removeValue(forKey: central.identifier)
         cameraIdentifierByCentralID.removeValue(forKey: central.identifier)
@@ -553,6 +572,13 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
                     "Insta360 peer \(peer) wrote CE81 (\(data.count) bytes): \(hexString(data))"
                 ))
             }
+            // Some SDK-connected ONE R cameras also send their display
+            // packets on CE81. They never own another camera's CE82 buttons.
+            if let camera = knownCameraForPeer?(request.central.identifier),
+               camera.model == .insta360OneR, camera.insta360UsesSDK == true {
+                onOneRStatus?(camera.id, data)
+                continue
+            }
             let cameraID: UUID?
             if let identifier = Insta360RemoteProtocol.cameraIdentifier(from: data) {
                 cameraID = assignCamera(
@@ -565,8 +591,8 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
             }
             if let cameraID {
                 noteSessionActivity(for: request.central, cameraID: cameraID, now: now)
-                handleStatusPacket(data, from: cameraID)
             }
+            handleStatusPacket(data, peer: request.central.identifier, cameraID: cameraID)
         }
         peripheral.respond(to: firstRequest, withResult: .success)
     }
@@ -577,32 +603,69 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
 }
 
 private extension Insta360RemoteService {
-    func reconcileRestoredSubscriptions() {
-        let unassignedCentrals = restoredCentralsByID.values.filter {
-            cameraIDByCentralID[$0.identifier] == nil
+    func reconcileSubscriptions() {
+        guard !requestedCameraIDs.isEmpty else { return }
+        // Live subscriptions arrive one at a time. A second peer can make an
+        // earlier guess ambiguous, or identify a better match. Drop any queued
+        // button with the old session, even if a replacement is already here.
+        for id in requestedCameraIDs where isGoUltra(id) {
+            guard let central = centralByCameraID[id],
+                  assignmentMatchByCentralID[central.identifier] == .requestOrderFallback,
+                  fallbackCameraID(for: central.identifier) != id else { continue }
+            unassign(central, from: id,
+                     reason: "the provisional GO Ultra match is no longer unique")
         }
-        guard !unassignedCentrals.isEmpty, !requestedCameraIDs.isEmpty else { return }
 
-        let assignments = Insta360RemoteAssignmentStrategy.assignments(
-            peerIdentifiers: unassignedCentrals.map(\.identifier),
-            requestedCameraIDs: requestedCameraIDs,
-            assignedCameraIDs: Set(centralByCameraID.keys)
-        )
-        for central in unassignedCentrals {
-            guard let assignment = assignments[central.identifier] else { continue }
-            attach(
-                central,
-                assignment: assignment,
-                interaction: "CoreBluetooth state restoration"
-            )
-            reportedActiveCameraIDs.remove(assignment.cameraID)
-            onEvent?(.cameraConnected(assignment.cameraID))
+        // Prefer exact matches before considering aliases and unknown peers.
+        let ordered = subscribers.values.sorted { lhs, rhs in
+            requestedCameraIDs.contains(lhs.identifier) && !requestedCameraIDs.contains(rhs.identifier)
+        }
+        for central in ordered {
+            if let id = cameraIDByCentralID[central.identifier] {
+                // A CE81 write may have identified this peer before it subscribed.
+                activateCommandSessionIfNeeded(for: id)
+            } else {
+                _ = assignCameraIfNeeded(central, interaction: "CE82 subscription")
+            }
         }
     }
 
+    func canRepresent(_ camera: DiscoveredCamera?, requestedID: UUID) -> Bool {
+        guard let camera, camera.model != .unknown else { return true }
+        guard camera.usesInsta360GPSRemote else { return false }
+        guard let name = cameraNamesByID[requestedID],
+              Insta360CameraNameClassifier.model(for: name) == camera.model else { return false }
+        guard Insta360CameraNameClassifier.isCredibleCameraName(camera.name),
+              Insta360CameraNameClassifier.isCredibleCameraName(name) else { return true }
+        return Insta360RemoteProtocol.wakeIdentifier(from: name) ==
+            Insta360RemoteProtocol.wakeIdentifier(from: camera.name)
+    }
+
+    // One requested camera can still have several possible subscribers.
+    // Never let dictionary iteration decide which one gets a shutter toggle.
+    func uniqueGoUltraPeer(for cameraID: UUID, including peer: UUID) -> UUID? {
+        let expected = cameraNamesByID[cameraID].flatMap(Insta360RemoteProtocol.wakeIdentifier)
+        let candidates = Set(subscribers.keys).union([peer]).filter { id in
+            guard id == peer || cameraIDByCentralID[id] == nil,
+                  canRepresent(knownCameraForPeer?(id), requestedID: cameraID) else { return false }
+            if let serial = cameraIdentifierByCentralID[id] { return serial == expected }
+            return true
+        }
+        let identified = candidates.filter { id in
+            if cameraIdentifierByCentralID[id] != nil { return true }
+            guard let name = knownCameraForPeer?(id)?.name else { return false }
+            return Insta360CameraNameClassifier.isCredibleCameraName(name)
+                && Insta360RemoteProtocol.wakeIdentifier(from: name) == expected
+        }
+        let matches = identified.isEmpty ? candidates : identified
+        return matches.count == 1 ? matches.first : nil
+    }
+
     func assignCameraIfNeeded(_ central: CBCentral, interaction: String) -> UUID? {
+        let known = knownCameraForPeer?(central.identifier)
+        if let known, known.model != .unknown, !known.usesInsta360GPSRemote { return nil }
         if let existing = cameraIDByCentralID[central.identifier] {
-            return existing
+            return requestedCameraIDs.contains(existing) ? existing : nil
         }
 
         if let identifier = cameraIdentifierByCentralID[central.identifier] {
@@ -614,6 +677,7 @@ private extension Insta360RemoteService {
         }
 
         if requestedCameraIDs.contains(central.identifier) {
+            guard canRepresent(known, requestedID: central.identifier) else { return nil }
             if let assignedCentral = centralByCameraID[central.identifier],
                assignedCentral.identifier != central.identifier {
                 let existingMatch = assignmentMatchByCentralID[assignedCentral.identifier]
@@ -622,10 +686,9 @@ private extension Insta360RemoteService {
                     > existingMatch.authorityRank else {
                     return nil
                 }
-                displace(
+                unassign(
                     assignedCentral,
                     from: central.identifier,
-                    replacementIsSubscribed: subscribedCentralIDs.contains(central.identifier),
                     reason: "an exact peer identifier became available"
                 )
             }
@@ -637,18 +700,25 @@ private extension Insta360RemoteService {
             return assignment.cameraID
         }
 
-        let peer = peerLabel(central.identifier)
-        guard let assignment = Insta360RemoteAssignmentStrategy.assignment(
-            peerIdentifier: central.identifier,
-            requestedCameraIDs: requestedCameraIDs,
-            assignedCameraIDs: Set(centralByCameraID.keys)
-        ) else {
-            onEvent?(.log("Unassigned Insta360 peer \(peer) initiated a \(interaction)."))
+        guard let cameraID = fallbackCameraID(for: central.identifier) else {
+            onEvent?(.log("No unique camera match for Insta360 peer \(peerLabel(central.identifier)) during \(interaction)."))
             return nil
         }
+        attach(central, assignment: .init(cameraID: cameraID, match: .requestOrderFallback), interaction: interaction)
+        return cameraID
+    }
 
-        attach(central, assignment: assignment, interaction: interaction)
-        return assignment.cameraID
+    func fallbackCameraID(for peer: UUID) -> UUID? {
+        let known = knownCameraForPeer?(peer)
+        let candidates = requestedCameraIDs.filter { id in
+            (centralByCameraID[id] == nil || centralByCameraID[id]?.identifier == peer)
+                && canRepresent(known, requestedID: id)
+        }
+        if let go = candidates.first(where: isGoUltra),
+           candidates.count > 1 || uniqueGoUltraPeer(for: go, including: peer) != peer {
+            return nil
+        }
+        return candidates.first
     }
 
     func assignCamera(
@@ -657,24 +727,26 @@ private extension Insta360RemoteService {
         interaction: String
     ) -> UUID? {
         cameraIdentifierByCentralID[central.identifier] = identifier
+        // A released camera can still identify itself on the retained link.
+        // Ignore matching traffic without losing the association for Connect.
+        if let id = cameraIDByCentralID[central.identifier], !requestedCameraIDs.contains(id),
+           let name = cameraNamesByID[id], Insta360RemoteProtocol.wakeIdentifier(from: name) == identifier {
+            return nil
+        }
+        let known = knownCameraForPeer?(central.identifier)
         let identifierLabel = String(data: identifier, encoding: .ascii) ?? hexString(identifier)
         guard let cameraID = Insta360RemoteAssignmentStrategy.cameraID(
             matching: identifier,
             cameraNamesByID: cameraNamesByID,
             requestedCameraIDs: requestedCameraIDs
-        ) else {
+        ), canRepresent(known, requestedID: cameraID) else {
             let peer = peerLabel(central.identifier)
-            onEvent?(.log(
-                "Insta360 peer \(peer) identified itself as \(identifierLabel), which is not a requested camera."
-            ))
-            if let existingMatch = assignmentMatchByCentralID[central.identifier],
-               existingMatch.authorityRank < Insta360RemoteAssignmentMatch.cameraSerialIdentifier.authorityRank,
-               let fallbackCameraID = cameraIDByCentralID[central.identifier] {
+            onEvent?(.log("Insta360 peer \(peer) reported \(identifierLabel) without a compatible remote request."))
+            if let assignedID = cameraIDByCentralID[central.identifier] {
                 unassign(
                     central,
-                    from: fallbackCameraID,
-                    notifyDisconnected: true,
-                    reason: "camera identifier \(identifierLabel) did not match the \(existingMatch.rawValue) assignment"
+                    from: assignedID,
+                    reason: "camera identifier \(identifierLabel) conflicts with the assignment"
                 )
             }
             return nil
@@ -690,7 +762,6 @@ private extension Insta360RemoteService {
                     "\(name): confirmed peer \(peerLabel(central.identifier)) using camera identifier \(identifierLabel)."
                 ))
             }
-            reportConnectedIfSubscribed(cameraID, central: central)
             return cameraID
         }
 
@@ -698,17 +769,15 @@ private extension Insta360RemoteService {
             unassign(
                 central,
                 from: previousCameraID,
-                notifyDisconnected: true,
                 reason: "camera identifier \(identifierLabel) superseded \(previousMatch?.rawValue ?? "an earlier assignment")"
             )
         }
 
         if let assignedCentral = centralByCameraID[cameraID],
            assignedCentral.identifier != central.identifier {
-            displace(
+            unassign(
                 assignedCentral,
                 from: cameraID,
-                replacementIsSubscribed: subscribedCentralIDs.contains(central.identifier),
                 reason: "camera identifier \(identifierLabel) identified peer \(peerLabel(central.identifier))"
             )
         }
@@ -721,7 +790,6 @@ private extension Insta360RemoteService {
             ),
             interaction: interaction
         )
-        reportConnectedIfSubscribed(cameraID, central: central)
         return cameraID
     }
 
@@ -735,7 +803,7 @@ private extension Insta360RemoteService {
         centralByCameraID[cameraID] = central
         cameraIDByCentralID[central.identifier] = cameraID
         assignmentMatchByCentralID[central.identifier] = assignment.match
-        beginCommandSession(for: cameraID)
+        activateCommandSessionIfNeeded(for: cameraID)
         let name = cameraNamesByID[cameraID] ?? "Insta360 camera"
         onEvent?(.log(
             "\(name): assigned Insta360 peer \(peer) by \(assignment.match.rawValue) during \(interaction)."
@@ -749,24 +817,9 @@ private extension Insta360RemoteService {
         startAdvertising()
     }
 
-    func displace(
-        _ central: CBCentral,
-        from cameraID: UUID,
-        replacementIsSubscribed: Bool,
-        reason: String
-    ) {
-        unassign(
-            central,
-            from: cameraID,
-            notifyDisconnected: !replacementIsSubscribed,
-            reason: reason
-        )
-    }
-
     func unassign(
         _ central: CBCentral,
         from cameraID: UUID,
-        notifyDisconnected: Bool,
         reason: String
     ) {
         guard cameraIDByCentralID[central.identifier] == cameraID else { return }
@@ -776,20 +829,16 @@ private extension Insta360RemoteService {
             centralByCameraID.removeValue(forKey: cameraID)
         }
         reportedActiveCameraIDs.remove(cameraID)
+        if subscribers[central.identifier] == nil {
+            recordingStatusByPeerID.removeValue(forKey: central.identifier)
+        }
         clearCommandSession(for: cameraID)
         let name = cameraNamesByID[cameraID] ?? "Insta360 camera"
         onEvent?(.log(
             "\(name): released peer \(peerLabel(central.identifier)) because \(reason)."
         ))
-        if notifyDisconnected {
-            onEvent?(.cameraDisconnected(cameraID))
-        }
-    }
-
-    func reportConnectedIfSubscribed(_ cameraID: UUID, central: CBCentral) {
-        guard subscribedCentralIDs.contains(central.identifier) else { return }
-        reportedActiveCameraIDs.remove(cameraID)
-        onEvent?(.cameraConnected(cameraID))
+        // Retire the store's delayed shutter even if a replacement is ready.
+        onEvent?(.cameraDisconnected(cameraID))
     }
 
     func clearActiveSessions(clearPublishedService: Bool) {
@@ -803,14 +852,13 @@ private extension Insta360RemoteService {
         cameraIDByCentralID.removeAll()
         assignmentMatchByCentralID.removeAll()
         cameraIdentifierByCentralID.removeAll()
-        restoredCentralsByID.removeAll()
-        subscribedCentralIDs.removeAll()
+        subscribers.removeAll()
         lastActivityByCentralID.removeAll()
         lastLoggedWriteByCentralID.removeAll()
         reportedActiveCameraIDs.removeAll()
-        recordingStatusByCameraID.removeAll()
+        recordingStatusByPeerID.removeAll()
         sessionIDByCameraID.removeAll()
-        buttonSequenceByCameraID.removeAll()
+        buttonSequenceByPeerID.removeAll()
         for command in pendingCommands.removeAll() {
             completeQueuedCommand(command, status: .skipped, message: "The Insta360 connection ended; the queued command was discarded.")
         }
@@ -827,7 +875,7 @@ private extension Insta360RemoteService {
 
     func noteSessionActivity(for central: CBCentral, cameraID: UUID, now: Date = Date()) {
         lastActivityByCentralID[central.identifier] = now
-        guard !subscribedCentralIDs.contains(central.identifier) else { return }
+        guard subscribers[central.identifier] == nil else { return }
         reportActiveSessionIfNeeded(cameraID)
     }
 
@@ -997,17 +1045,34 @@ private extension Insta360RemoteService {
         startAdvertising()
     }
 
-    func beginCommandSession(for cameraID: UUID) {
-        clearCommandSession(for: cameraID)
+    func subscribedCentral(for cameraID: UUID) -> CBCentral? {
+        guard let peer = centralByCameraID[cameraID]?.identifier else { return nil }
+        return subscribers[peer]
+    }
+
+    func activateCommandSessionIfNeeded(for cameraID: UUID) {
+        guard sessionIDByCameraID[cameraID] == nil,
+              requestedCameraIDs.contains(cameraID),
+              let central = subscribedCentral(for: cameraID) else { return }
+        // Keep fresh CE81 feedback received before CE82 opened. A duplicate
+        // subscription must not reset a shutter cooldown or a queued command.
+        var status = recordingStatusByPeerID[central.identifier] ?? Insta360RemoteRecordingStatus()
+        status.expire(at: Date())
+        recordingStatusByPeerID[central.identifier] = status
         sessionIDByCameraID[cameraID] = UUID()
-        buttonSequenceByCameraID[cameraID] = Insta360RemoteButtonSequence()
-        recordingStatusByCameraID[cameraID] = Insta360RemoteRecordingStatus()
+        reportedActiveCameraIDs.remove(cameraID)
+        onEvent?(.cameraConnected(cameraID))
+        if status.state == .recording, !status.awaitingStopFeedback {
+            onEvent?(.cameraStatus(cameraID, CameraStatusUpdate(recordingState: .recording)))
+        }
+    }
+
+    func isGoUltra(_ cameraID: UUID) -> Bool {
+        Insta360CameraNameClassifier.model(for: cameraNamesByID[cameraID] ?? "") == .insta360GoUltra
     }
 
     func clearCommandSession(for cameraID: UUID) {
         sessionIDByCameraID.removeValue(forKey: cameraID)
-        buttonSequenceByCameraID.removeValue(forKey: cameraID)
-        recordingStatusByCameraID.removeValue(forKey: cameraID)
         for command in pendingCommands.remove(for: cameraID) {
             completeQueuedCommand(command, status: .skipped, message: "The Insta360 connection changed; the queued command was discarded.")
         }
@@ -1028,14 +1093,13 @@ private extension Insta360RemoteService {
             message: "The Insta360 remote notification characteristic is not ready."
         )
         guard let notifyCharacteristic,
-              let central = centralByCameraID[cameraID],
-              let sessionID = sessionIDByCameraID[cameraID],
-              subscribedCentralIDs.contains(central.identifier) else {
+              let central = subscribedCentral(for: cameraID),
+              let sessionID = sessionIDByCameraID[cameraID] else {
             return commandResult
         }
 
-        if transmitButton(data, to: cameraID, characteristic: notifyCharacteristic, central: central) {
-            noteCommandSent(command, to: cameraID)
+        if transmitButton(data, characteristic: notifyCharacteristic, central: central) {
+            noteCommandSent(command, to: central.identifier)
             commandResult.status = .sent
             commandResult.message = message
             return commandResult
@@ -1048,7 +1112,7 @@ private extension Insta360RemoteService {
             result: commandResult,
             peerID: central.identifier,
             sessionID: sessionID,
-            recordingRevision: recordingStatusByCameraID[cameraID]?.revision ?? 0,
+            recordingRevision: recordingStatusByPeerID[central.identifier]?.revision ?? 0,
             enqueuedAt: Date()
         ))
         startStatusTimerIfNeeded()
@@ -1059,7 +1123,7 @@ private extension Insta360RemoteService {
         expireRecordingTimers(now: now)
         while let update = pendingCommands.first {
             let cameraID = update.result.cameraID
-            let central = centralByCameraID[cameraID]
+            let central = subscribedCentral(for: cameraID)
             if let reason = queuedCommandRejectionReason(update, now: now) {
                 pendingCommands.removeFirst()
                 completeQueuedCommand(update, status: .skipped, message: reason)
@@ -1070,35 +1134,34 @@ private extension Insta360RemoteService {
                 completeQueuedCommand(update, status: .failed, message: "The Insta360 command channel is no longer available.")
                 continue
             }
-            guard transmitButton(update.data, to: cameraID, characteristic: notifyCharacteristic, central: central) else {
+            guard transmitButton(update.data, characteristic: notifyCharacteristic, central: central) else {
                 return
             }
             pendingCommands.removeFirst()
-            noteCommandSent(update.result.command, to: cameraID)
+            noteCommandSent(update.result.command, to: central.identifier)
             completeQueuedCommand(update, status: .sent, message: "Sent the queued Insta360 remote command.")
         }
     }
 
-    func transmitButton(_ template: Data, to cameraID: UUID, characteristic: CBMutableCharacteristic, central: CBCentral) -> Bool {
-        var sequence = buttonSequenceByCameraID[cameraID] ?? Insta360RemoteButtonSequence()
+    func transmitButton(_ template: Data, characteristic: CBMutableCharacteristic, central: CBCentral) -> Bool {
+        var sequence = buttonSequenceByPeerID[central.identifier] ?? Insta360RemoteButtonSequence()
         let packet = sequence.packet(template)
         guard peripheralManager.updateValue(packet, for: characteristic, onSubscribedCentrals: [central]) else { return false }
-        onEvent?(.log("Insta360 button sent to \(peerLabel(central.identifier)), sequence \(sequence.value): \(hexString(packet))"))
+        let identity = assignmentMatchByCentralID[central.identifier]?.rawValue ?? "unverified"
+        onEvent?(.log("Insta360 button sent to \(peerLabel(central.identifier)), \(identity), sequence \(sequence.value): \(hexString(packet))"))
         sequence.didSend()
-        buttonSequenceByCameraID[cameraID] = sequence
+        buttonSequenceByPeerID[central.identifier] = sequence
         return true
     }
 
     func queuedCommandRejectionReason(_ command: Insta360RemotePendingCommand, now: Date) -> String? {
         let cameraID = command.result.cameraID
-        let central = centralByCameraID[cameraID]
-        let isSubscribed = central.map { subscribedCentralIDs.contains($0.identifier) } ?? false
         return command.discardReason(
             now: now,
-            peerID: isSubscribed ? central?.identifier : nil,
+            peerID: subscribedCentral(for: cameraID)?.identifier,
             sessionID: requestedCameraIDs.contains(cameraID) ? sessionIDByCameraID[cameraID] : nil,
-            recordingRevision: recordingStatusByCameraID[cameraID]?.revision
-        ) ?? recordingStatusByCameraID[cameraID]?.rejectionReason(for: command.result.command)
+            recordingRevision: recordingStatusByPeerID[command.peerID]?.revision
+        ) ?? recordingStatusByPeerID[command.peerID]?.rejectionReason(for: command.result.command)
     }
 
     func discardInvalidPendingCommands(now: Date) {
@@ -1110,12 +1173,10 @@ private extension Insta360RemoteService {
         }
     }
 
-    func noteCommandSent(_ command: CameraCommand, to cameraID: UUID) {
+    func noteCommandSent(_ command: CameraCommand, to peer: UUID) {
         switch command {
         case .startRecording, .stopRecording, .capturePhoto, .toggleRecording:
-            var status = recordingStatusByCameraID[cameraID] ?? Insta360RemoteRecordingStatus()
-            status.shutterSent(at: Date())
-            recordingStatusByCameraID[cameraID] = status
+            recordingStatusByPeerID[peer, default: Insta360RemoteRecordingStatus()].shutterSent(at: Date())
         case .addHighlight, .setMode, .loadGoProPreset, .cycleMode, .applySetting, .keepAlive:
             break
         }
@@ -1130,14 +1191,18 @@ private extension Insta360RemoteService {
         onEvent?(.log("\(result.cameraName): \(message)"))
     }
 
-    func handleStatusPacket(_ data: Data, from cameraID: UUID) {
-        guard requestedCameraIDs.contains(cameraID),
-              let timer = Insta360RemoteProtocol.recordingTimeLabel(from: data) else { return }
-
-        var status = recordingStatusByCameraID[cameraID] ?? Insta360RemoteRecordingStatus()
+    func handleStatusPacket(_ data: Data, peer: UUID, cameraID: UUID?) {
+        guard let timer = Insta360RemoteProtocol.recordingTimeLabel(from: data) else { return }
+        if cameraID == nil, subscribers[peer] == nil {
+            // GO Ultra routing can defer assignment until a serial arrives.
+            // A timer may precede both that serial and the CE82 subscription.
+            guard requestedCameraIDs.contains(where: isGoUltra) else { return }
+            startStatusTimerIfNeeded()
+        }
+        var status = recordingStatusByPeerID[peer] ?? Insta360RemoteRecordingStatus()
         let changed = status.observeTimer(at: Date())
-        recordingStatusByCameraID[cameraID] = status
-        guard !status.awaitingStopFeedback else { return }
+        recordingStatusByPeerID[peer] = status
+        guard let cameraID, !status.awaitingStopFeedback else { return }
         onEvent?(.cameraStatus(cameraID, CameraStatusUpdate(recordingState: .recording)))
         if changed {
             let name = cameraNamesByID[cameraID] ?? "Insta360 camera"
@@ -1159,9 +1224,14 @@ private extension Insta360RemoteService {
     }
 
     func expireRecordingTimers(now: Date = Date()) {
-        for cameraID in Array(recordingStatusByCameraID.keys) {
-            guard var status = recordingStatusByCameraID[cameraID], status.expire(at: now) else { continue }
-            recordingStatusByCameraID[cameraID] = status
+        for (peer, var status) in recordingStatusByPeerID {
+            guard status.expire(at: now) else { continue }
+            guard let cameraID = cameraIDByCentralID[peer], requestedCameraIDs.contains(cameraID) else {
+                // Unidentified peers may never subscribe or send a disconnect.
+                recordingStatusByPeerID.removeValue(forKey: peer)
+                continue
+            }
+            recordingStatusByPeerID[peer] = status
             onEvent?(.cameraStatus(cameraID, CameraStatusUpdate(recordingState: .unknown)))
             let name = cameraNamesByID[cameraID] ?? "Insta360 camera"
             onEvent?(.log("\(name): recording feedback expired; recording status is unknown."))

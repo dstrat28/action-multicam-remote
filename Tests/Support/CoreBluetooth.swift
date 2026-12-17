@@ -124,6 +124,7 @@ public final class CBCentralManager {
     public func cancelPeripheralConnection(_ peripheral: CBPeripheral) { disconnectCount += 1 }
 }
 public final class CBPeripheralManager {
+    public weak var delegate: (any CBPeripheralManagerDelegate)?
     public struct Response { public let request: CBATTRequest; public let result: CBATTError.Code }
     public struct Update { public let data: Data; public let centrals: [CBCentral]? }
     public static var instances: [CBPeripheralManager] = []
@@ -134,7 +135,10 @@ public final class CBPeripheralManager {
     public private(set) var responses: [Response] = []
     public private(set) var updates: [Update] = []
     public private(set) var advertisements: [[String: Any]] = []
-    public init(delegate: CBPeripheralManagerDelegate?, queue: DispatchQueue?, options: [String: Any]?) { Self.instances.append(self) }
+    public init(delegate: CBPeripheralManagerDelegate?, queue: DispatchQueue?, options: [String: Any]?) {
+        self.delegate = delegate
+        Self.instances.append(self)
+    }
     public func add(_ service: CBMutableService) { services.append(service) }
     public func removeAllServices() { services.removeAll() }
     public func startAdvertising(_ data: [String: Any]?) { isAdvertising = true; advertisements.append(data ?? [:]) }
