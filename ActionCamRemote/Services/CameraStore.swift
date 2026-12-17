@@ -227,7 +227,8 @@ final class CameraStore {
         }
         #endif
         service.onEvent = { [weak self] event in
-            Task { @MainActor in
+            // Preserve disconnect -> reconnect order when a peer is replaced.
+            DispatchQueue.main.async {
                 self?.handleInsta360(event)
             }
         }
@@ -947,8 +948,7 @@ final class CameraStore {
     private func clearInsta360CaptureIntents(for id: UUID) {
         settleStopIntent(for: id)
         clearStateGuards(for: id)
-        pendingStartCameraIDs.remove(id)
-        cancelStartRecording(for: id)
+        cancelPendingStart(for: id)
         cancelVideoModeSwitch(for: id)
         cancelWakeRetry(for: id)
         reconnectTasksByCameraID[id]?.cancel()
@@ -974,7 +974,7 @@ final class CameraStore {
         cancelConnectionTimeout(for: camera.id)
         cancelConnectedStalenessTimeout(for: camera.id)
         clearStateGuards(for: camera.id)
-        pendingStartCameraIDs.remove(camera.id)
+        cancelPendingStart(for: camera.id)
         userDisconnectedCameraIDs.insert(camera.id)
         appendLog("\(camera.name): user requested disconnect; automatic reconnection is paused.")
 
@@ -1236,9 +1236,7 @@ final class CameraStore {
     }
 
     func stopRecording(_ camera: DiscoveredCamera) {
-        cancelStartRecording(for: camera.id)
-        pendingStartCameraIDs.remove(camera.id)
-        pendingStartConnectionFailuresByCameraID.removeValue(forKey: camera.id)
+        cancelPendingStart(for: camera.id)
         cancelWakeRetry(for: camera.id)
         savedStopReconnectAttemptedIDs.remove(camera.id)
         guard camera.connectionState == .connected else {
@@ -1400,6 +1398,7 @@ private extension CameraStore {
                 detail: "Insta360 GPS Remote connected. Valid timer packets indicate recording; missing timers leave recording status unknown."
             )
         case let .cameraDisconnected(id):
+            cancelPendingStart(for: id)
             updateCamera(id, state: .disconnected, detail: "Insta360 camera left the GPS Remote service.")
         case let .cameraStatus(id, update):
             if update.recordingState == .unknown,
@@ -1408,6 +1407,9 @@ private extension CameraStore {
                 unconfirmedRemoteStartIDs.insert(id)
                 appendLog("\(camera.name): \(Self.unconfirmedStartMessage)")
             } else if update.recordingState == .recording {
+                // A timer before the delayed shutter satisfies Start. Replaying
+                // it on a later subscription could toggle that recording off.
+                if pendingStartCameraIDs.contains(id) { cancelPendingStart(for: id) }
                 unconfirmedRemoteStartIDs.remove(id)
             }
             updateCameraStatus(id, update: update)
@@ -2826,6 +2828,7 @@ private extension CameraStore {
         guard pendingStartCameraIDs.contains(id) else { return }
         guard let latest = cameras.first(where: { $0.id == id }), latest.connectionState == .connected else { return }
 
+        if latest.usesInsta360GPSRemote, startRecordingTasksByCameraID[id] != nil { return }
         appendLog("\(latest.name): sending queued start after reconnect.")
         scheduleRecordAfterModeSwitch(for: [latest.id])
     }
@@ -2895,12 +2898,10 @@ private extension CameraStore {
         }
 
         for camera in readyCameras {
-            cancelStartRecording(for: camera.id)
+            cancelPendingStart(for: camera.id)
             cancelVideoModeSwitch(for: camera.id)
             cancelWakeRetry(for: camera.id)
             cancelPhotoCaptureReset(for: camera.id)
-            pendingStartCameraIDs.remove(camera.id)
-            pendingStartConnectionFailuresByCameraID.removeValue(forKey: camera.id)
             clearStateGuards(for: camera.id)
             updateCameraStatus(camera.id, update: CameraStatusUpdate(recordingState: .starting))
             schedulePhotoCaptureReset(for: camera.id)
@@ -2937,13 +2938,23 @@ private extension CameraStore {
     func scheduleRecordAfterModeSwitch(for ids: [UUID]) {
         for id in ids {
             let delay = modeSwitchDelay
+            let remoteSession = insta360Remote?.commandSessionID(for: id)
             startRecordingTasksByCameraID[id] = Task { [weak self] in
                 try? await Task.sleep(for: delay)
-                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    guard let self else { return }
-                    guard let latest = self.cameras.first(where: { $0.id == id }) else { return }
-                    guard self.startRecordingTasksByCameraID[id] != nil else { return }
+                    guard !Task.isCancelled, let self, self.startRecordingTasksByCameraID[id] != nil,
+                          let latest = self.cameras.first(where: { $0.id == id }) else { return }
+                    // The service can change sessions before its queued store
+                    // callbacks run. A delayed toggle belongs to the original link.
+                    if latest.usesInsta360GPSRemote, !self.isDemoMode,
+                       remoteSession == nil || remoteSession != self.insta360Remote?.commandSessionID(for: id) {
+                        self.cancelPendingStart(for: id)
+                        if latest.recordingState == .starting {
+                            self.updateCameraStatus(id, update: CameraStatusUpdate(recordingState: .unknown))
+                        }
+                        self.appendLog("\(latest.name): Start cancelled because the remote connection changed.")
+                        return
+                    }
                     guard latest.connectionState == .connected,
                           CameraRecordingStartPolicy.shouldDispatch(
                               brand: latest.brand,
@@ -2984,14 +2995,6 @@ private extension CameraStore {
                         self.pendingStartCameraIDs.remove(id)
                         self.modeSwitchAttemptsByCameraID.removeValue(forKey: id)
                         self.updateCameraStatus(id, update: CameraStatusUpdate(recordingState: .stopped))
-                        self.startRecordingTasksByCameraID[id] = nil
-                        return
-                    }
-
-                    if latest.brand == .dji {
-                        self.send(.startRecording, to: [latest])
-                        self.scheduleWakeRetryIfNeeded(for: [latest])
-                        self.modeSwitchAttemptsByCameraID.removeValue(forKey: id)
                         self.startRecordingTasksByCameraID[id] = nil
                         return
                     }
@@ -3072,6 +3075,12 @@ private extension CameraStore {
     func cancelWakeRetry(for id: UUID) {
         wakeRetryTasksByCameraID[id]?.cancel()
         wakeRetryTasksByCameraID[id] = nil
+    }
+
+    func cancelPendingStart(for id: UUID) {
+        cancelStartRecording(for: id)
+        pendingStartCameraIDs.remove(id)
+        pendingStartConnectionFailuresByCameraID.removeValue(forKey: id)
     }
 
     func cancelStartRecording(for id: UUID) {

@@ -87,6 +87,7 @@ enum CameraStoreRecordingWorkRegression {
         await waitUntil("Disconnect must permit discovery again") { store.isScanning }
         await checkPreservedSDKModes(store)
         await checkMixedInsta360Connections()
+        await checkDelayedRemoteStart()
         await checkInsta360DiscoveryRecovery(name: "X3 ABC123", model: .insta360X3, shortenedName: "X3")
         await checkInsta360DiscoveryRecovery(name: "GO 3S ABC123", model: .insta360Go3S, shortenedName: "GO 3")
         await checkNewerInsta360IdentitySurvivesWeakScan()
@@ -102,6 +103,63 @@ enum CameraStoreRecordingWorkRegression {
         await checkDJIStopRecovery(.cameraRestarted)
         await checkDJIStopRecovery(.reconnectTimeout)
         print("Store recording-work checks passed: SDK mode preservation, quick transitions, pairing, discovery, disconnect and Watch reconnect.")
+    }
+
+    private static func checkDelayedRemoteStart() async {
+        let store = CameraStore(demoMode: true)
+        store.isDemoMode = false
+        let go = DiscoveredCamera(id: UUID(), name: "GO Ultra DEF456", brand: .insta360, model: .insta360GoUltra,
+            rssi: -40, capabilities: [.record, .status], connectionState: .discovered,
+            recordingState: .unknown, isPaired: true, isSelected: true, lastSeen: Date())
+        store.cameras = [go]
+        store.connect(go)
+        let manager = CBPeripheralManager.instances.last!
+        let remote = manager.delegate as! Insta360RemoteService
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        let first = CBCentral(), exact = CBCentral(identifier: go.id)
+        func subscribe(_ peer: CBCentral) async {
+            remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
+            await waitUntil("A new remote session must start without the old shutter intent") {
+                store.cameras[0].isConnected && store.cameras[0].recordingState == .unknown
+            }
+        }
+        await subscribe(first)
+        store.startRecording(store.cameras[0])
+        await subscribe(exact)
+        try? await Task.sleep(for: .seconds(2))
+        precondition(manager.updates.isEmpty, "A delayed shutter must not move to a replacement peer")
+
+        store.startRecording(store.cameras[0])
+        store.disconnect(store.cameras[0])
+        store.connectAvailableCamera(store.cameras[0])
+        await waitUntil("Reconnect must reuse the physical link") { store.cameras[0].isConnected }
+        try? await Task.sleep(for: .seconds(2))
+        precondition(manager.updates.isEmpty, "Manual disconnect must cancel the delayed shutter")
+
+        store.startScanning()
+        store.startRecording(store.cameras[0])
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        remote.peripheralManager(manager, didReceiveWrite: [
+            CBATTRequest(central: exact, characteristic: write, offset: 0, value: timer)
+        ])
+        await waitUntil("An early timer must settle Start and permit discovery to pause") {
+            store.cameras[0].recordingState == .recording && !store.isScanning
+        }
+        remote.peripheralManager(manager, central: exact, didUnsubscribeFrom: notify)
+        await waitUntil("The recording peer must disconnect") { !store.cameras[0].isConnected }
+        await subscribe(exact)
+        try? await Task.sleep(for: .seconds(2))
+        precondition(manager.updates.isEmpty, "Never replay a Start already satisfied by a camera timer")
+
+        store.startRecording(store.cameras[0])
+        remote.reconcileKnownSessions()
+        await waitUntil("A duplicate connection report must preserve the current Start") { !manager.updates.isEmpty }
+        precondition(manager.updates.map(\.data) == [Insta360RemoteProtocol.shutterCommand])
+        precondition(manager.updates[0].centrals?.first === exact)
+        store.disconnect(store.cameras[0])
     }
 
     private static func checkMixedInsta360Connections() async {

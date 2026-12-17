@@ -124,6 +124,9 @@ Each Bluetooth peer keeps its own counter and shutter cooldown until its
 physical subscription ends. A recording timer received before identification
 or before the command channel opens still counts for that peer.
 Repeated subscription callbacks preserve pending commands and cooldowns.
+A Start waiting for the multicam delay belongs to its original remote session.
+A recording timer satisfies it immediately. Losing or replacing that session
+cancels the delayed shutter, even if the next peer connects immediately.
 Disconnect stops idle traffic, discards queued buttons and keeps the camera
 disconnected when Multicam returns to the foreground. If the physical link
 is still open, Connect reuses it and preserves the counter and cooldown.

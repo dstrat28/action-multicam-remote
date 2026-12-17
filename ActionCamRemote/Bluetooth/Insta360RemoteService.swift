@@ -95,6 +95,10 @@ final class Insta360RemoteService: NSObject {
         peripheralManager.state
     }
 
+    func commandSessionID(for cameraID: UUID) -> UUID? {
+        sessionIDByCameraID[cameraID]
+    }
+
     func requestConnection(cameraID: UUID, cameraName: String) {
         cameraNamesByID[cameraID] = cameraName
         if !requestedCameraIDs.contains(cameraID) {
@@ -127,7 +131,7 @@ final class Insta360RemoteService: NSObject {
         if let assignedID = cameraIDByCentralID[camera.id],
            let central = centralByCameraID[assignedID],
            !canRepresent(camera, requestedID: assignedID) {
-            unassign(central, from: assignedID, notifyDisconnected: true,
+            unassign(central, from: assignedID,
                      reason: "discovery identified a different camera or control route")
         }
         // The first identifying advertisement can arrive after CE82 opens.
@@ -613,7 +617,7 @@ private extension Insta360RemoteService {
             guard let central = centralByCameraID[id],
                   assignmentMatchByCentralID[central.identifier] == .requestOrderFallback,
                   fallbackCameraID(for: central.identifier) != id else { continue }
-            unassign(central, from: id, notifyDisconnected: true,
+            unassign(central, from: id,
                      reason: "the provisional GO Ultra match is no longer unique")
         }
 
@@ -687,10 +691,9 @@ private extension Insta360RemoteService {
                     > existingMatch.authorityRank else {
                     return nil
                 }
-                displace(
+                unassign(
                     assignedCentral,
                     from: central.identifier,
-                    replacementIsSubscribed: subscribers[central.identifier] != nil,
                     reason: "an exact peer identifier became available"
                 )
             }
@@ -748,7 +751,6 @@ private extension Insta360RemoteService {
                 unassign(
                     central,
                     from: assignedID,
-                    notifyDisconnected: true,
                     reason: "camera identifier \(identifierLabel) conflicts with the assignment"
                 )
             }
@@ -772,17 +774,15 @@ private extension Insta360RemoteService {
             unassign(
                 central,
                 from: previousCameraID,
-                notifyDisconnected: true,
                 reason: "camera identifier \(identifierLabel) superseded \(previousMatch?.rawValue ?? "an earlier assignment")"
             )
         }
 
         if let assignedCentral = centralByCameraID[cameraID],
            assignedCentral.identifier != central.identifier {
-            displace(
+            unassign(
                 assignedCentral,
                 from: cameraID,
-                replacementIsSubscribed: subscribers[central.identifier] != nil,
                 reason: "camera identifier \(identifierLabel) identified peer \(peerLabel(central.identifier))"
             )
         }
@@ -822,24 +822,9 @@ private extension Insta360RemoteService {
         startAdvertising()
     }
 
-    func displace(
-        _ central: CBCentral,
-        from cameraID: UUID,
-        replacementIsSubscribed: Bool,
-        reason: String
-    ) {
-        unassign(
-            central,
-            from: cameraID,
-            notifyDisconnected: !replacementIsSubscribed,
-            reason: reason
-        )
-    }
-
     func unassign(
         _ central: CBCentral,
         from cameraID: UUID,
-        notifyDisconnected: Bool,
         reason: String
     ) {
         guard cameraIDByCentralID[central.identifier] == cameraID else { return }
@@ -857,9 +842,8 @@ private extension Insta360RemoteService {
         onEvent?(.log(
             "\(name): released peer \(peerLabel(central.identifier)) because \(reason)."
         ))
-        if notifyDisconnected {
-            onEvent?(.cameraDisconnected(cameraID))
-        }
+        // Retire the store's delayed shutter even if a replacement is ready.
+        onEvent?(.cameraDisconnected(cameraID))
     }
 
     func clearActiveSessions(clearPublishedService: Bool) {
