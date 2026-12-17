@@ -250,16 +250,17 @@ included a normal video selector with `5.7K 2:1|30`, a photo selector with
 
 ONE R reads both fields in the [vendor example's order](https://github.com/Insta360Develop/Insta360-Developer_Docs/blob/main/docs/en/sdk/x-ace-go/ios/api.md#retrieve-the-current-capture-mode)
 with its ten-second request timeout. Diagnostics log changed raw values and
-the SDK success list. Only a successful `(0, 0)` pair needs extra evidence on
-this model. The SDK client's Bluetooth UUID and the reported six-character
-identifier must both match. A normal selector (`01 60` or `01 70`) needs a
+the SDK success list. A standalone ONE R that sends no mode selectors
+retains the SDK's Photo priority for `(0, 0)`. Once a selector arrives in
+that connection, a successful `(0, 0)` pair needs fresh display evidence.
+The SDK client's Bluetooth UUID and the six-character identifier must
+both match. A normal selector (`01 60` or `01 70`) needs a
 matching subsequent settings line within five seconds. The two-byte mode
 format is also described in [community remote captures](https://github.com/SchrodiL/insta360-ble-protocol/blob/main/PROTOCOL-DECODED.md).
 Earlier selector evidence is discarded when the SDK accepts a mode change.
 A fresh stopped SDK status is still required. An unambiguous SDK result takes
-priority. Without corroboration the zero pair remains unknown. This can leave
-both capture actions unavailable on a standalone ONE R that consistently
-reports two zeroes and supplies no display packets.
+priority. After a selector, expired or conflicting evidence leaves the zero
+pair unresolved until fresh evidence arrives or the SDK reconnects.
 
 This uses unsolicited status only when the remote service is already active.
 The ONE R never sends a remote shutter toggle or starts a second connection.

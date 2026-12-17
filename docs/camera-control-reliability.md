@@ -127,7 +127,7 @@ Repeated subscription callbacks preserve pending commands and cooldowns.
 A Start waiting for the multicam delay belongs to its original remote session.
 A recording timer satisfies it immediately. Losing or replacing that session
 cancels the delayed shutter, even if the next peer connects immediately.
-Disconnect stops idle traffic, discards queued buttons and keeps the camera
+Disconnect discards queued buttons and keeps the camera
 disconnected when Multicam returns to the foreground. If the physical link
 is still open, Connect reuses it and preserves the counter and cooldown.
 Removing a saved camera cancels its outstanding remote request even when offline.
@@ -154,13 +154,13 @@ its underlying recording state remains unknown. Missing confirmation adds no new
 recording lockout.
 
 The sequence behavior comes from [physical X4 remote observations](https://github.com/TheAngryRaven/insta360-ble-gps-spec/blob/7964f1133e5d0f2c7eb73aaaaf5d6ebdd2127199/README.md).
-GO Ultra uses an experimental part of that X4 protocol. While subscribed with
-enough space for the packet, it receives 10 Hz CE82 RMC messages marked void
-with blank position and motion fields. No phone location is read. The stream
-pauses when Bluetooth is busy and yields to queued buttons. Its effect on
-GO Ultra firmware and battery life still needs hardware testing. A Start with
-no timer shows **Start unconfirmed** after the feedback window. Check the
-physical camera before another press because a second toggle could stop it.
+Multicam sends the existing shutter packet on request. It does not send
+a continuous GPS stream to the GO Ultra. The report did not establish
+a need for one.
+
+If no timer arrives during the feedback window, the app shows
+**Start unconfirmed**. Check the camera before pressing Record again
+because a second toggle could stop it.
 
 The remote service checks incoming peer IDs against discovered cameras
 during subscription, restoration and serial identification. SDK and
@@ -171,9 +171,8 @@ the peer to identify itself. For both live and restored connections, one
 eligible peer for one GO Ultra can receive a provisional assignment. A new
 subscriber or a later advertisement can change that match. A unique matching
 camera name and serial take priority. If the choice is ambiguous, the app
-stops idle traffic and waits for identification. It discards queued commands
-when the match changes. A successful BLE write alone cannot identify
-the camera or confirm recording.
+waits for identification. It discards queued commands when the match changes.
+A successful BLE write alone cannot identify the camera or confirm recording.
 
 Multicam has not been tested on Insta360 hardware. Host checks replay documented
 packets and exercise parser boundaries, command correlation, timeouts, fallback

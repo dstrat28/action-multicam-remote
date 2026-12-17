@@ -65,9 +65,6 @@ final class Insta360RemoteService: NSObject {
     private var buttonSequenceByPeerID: [UUID: Insta360RemoteButtonSequence] = [:]
     private var pendingCommands = Insta360RemoteCommandQueue()
     private var statusTimer: Timer?
-    private var noFixTimer: Timer?
-    private var noFixCameraIDs: Set<UUID> = []
-    private var updatesBlocked = false
     private var wakeTimer: Timer?
     private var pendingWake: WakeRequest?
     private var activeWake: WakeRequest?
@@ -87,7 +84,6 @@ final class Insta360RemoteService: NSObject {
 
     deinit {
         statusTimer?.invalidate()
-        noFixTimer?.invalidate()
         wakeTimer?.invalidate()
     }
 
@@ -144,8 +140,8 @@ final class Insta360RemoteService: NSObject {
     func release(cameraID: UUID) {
         requestedCameraIDs.removeAll { $0 == cameraID }
         // A physical subscription can outlive a user disconnect. Discard
-        // queued commands and stop idle traffic, but keep the button counter
-        // and cooldown until that subscription actually ends.
+        // queued commands but keep the button counter and cooldown until
+        // that subscription actually ends.
         clearCommandSession(for: cameraID)
         if pendingWake?.cameraID == cameraID || activeWake?.cameraID == cameraID {
             cancelWakeAndResumeRemoteAdvertising()
@@ -294,7 +290,7 @@ final class Insta360RemoteService: NSObject {
                 cameraName: cameraName,
                 command: command,
                 status: .sent,
-                message: "The GPS Remote service manages its own connection."
+                message: "The subscribed GPS Remote connection does not require an app heartbeat."
             )
         }
 
@@ -602,7 +598,6 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
-        updatesBlocked = false
         flushPendingUpdates()
     }
 }
@@ -848,10 +843,6 @@ private extension Insta360RemoteService {
 
     func clearActiveSessions(clearPublishedService: Bool) {
         let connectedCameraIDs = Array(centralByCameraID.keys)
-        noFixCameraIDs.removeAll()
-        noFixTimer?.invalidate()
-        noFixTimer = nil
-        updatesBlocked = false
         wakeTimer?.invalidate()
         wakeTimer = nil
         pendingWake = nil
@@ -1074,42 +1065,13 @@ private extension Insta360RemoteService {
         if status.state == .recording, !status.awaitingStopFeedback {
             onEvent?(.cameraStatus(cameraID, CameraStatusUpdate(recordingState: .recording)))
         }
-        guard isGoUltra(cameraID),
-              central.maximumUpdateValueLength >= Insta360RemoteProtocol.noFixPacket(at: Date()).count else { return }
-        noFixCameraIDs.insert(cameraID)
-        guard noFixTimer == nil else { return }
-        // Some cameras go silent between subscription and the first
-        // button. Reproduce the remote's idle traffic on GO Ultra only.
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            self?.sendNoFixUpdates()
-        }
-        noFixTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     func isGoUltra(_ cameraID: UUID) -> Bool {
         Insta360CameraNameClassifier.model(for: cameraNamesByID[cameraID] ?? "") == .insta360GoUltra
     }
 
-    func sendNoFixUpdates() {
-        // Liveness is disposable. Never queue it or let it jump a button.
-        guard !updatesBlocked, pendingCommands.first == nil, let notifyCharacteristic else { return }
-        let packet = Insta360RemoteProtocol.noFixPacket(at: Date())
-        for id in noFixCameraIDs {
-            guard let central = subscribedCentral(for: id),
-                  central.maximumUpdateValueLength >= packet.count else { continue }
-            if !peripheralManager.updateValue(packet, for: notifyCharacteristic, onSubscribedCentrals: [central]) {
-                updatesBlocked = true
-                return
-            }
-        }
-    }
-
     func clearCommandSession(for cameraID: UUID) {
-        if noFixCameraIDs.remove(cameraID) != nil, noFixCameraIDs.isEmpty {
-            noFixTimer?.invalidate()
-            noFixTimer = nil
-        }
         sessionIDByCameraID.removeValue(forKey: cameraID)
         for command in pendingCommands.remove(for: cameraID) {
             completeQueuedCommand(command, status: .skipped, message: "The Insta360 connection changed; the queued command was discarded.")
@@ -1136,7 +1098,7 @@ private extension Insta360RemoteService {
             return commandResult
         }
 
-        if transmitButton(data, to: cameraID, characteristic: notifyCharacteristic, central: central) {
+        if transmitButton(data, characteristic: notifyCharacteristic, central: central) {
             noteCommandSent(command, to: central.identifier)
             commandResult.status = .sent
             commandResult.message = message
@@ -1172,7 +1134,7 @@ private extension Insta360RemoteService {
                 completeQueuedCommand(update, status: .failed, message: "The Insta360 command channel is no longer available.")
                 continue
             }
-            guard transmitButton(update.data, to: cameraID, characteristic: notifyCharacteristic, central: central) else {
+            guard transmitButton(update.data, characteristic: notifyCharacteristic, central: central) else {
                 return
             }
             pendingCommands.removeFirst()
@@ -1181,17 +1143,12 @@ private extension Insta360RemoteService {
         }
     }
 
-    func transmitButton(_ template: Data, to cameraID: UUID, characteristic: CBMutableCharacteristic, central: CBCentral) -> Bool {
-        guard !updatesBlocked else { return false }
+    func transmitButton(_ template: Data, characteristic: CBMutableCharacteristic, central: CBCentral) -> Bool {
         var sequence = buttonSequenceByPeerID[central.identifier] ?? Insta360RemoteButtonSequence()
         let packet = sequence.packet(template)
-        guard peripheralManager.updateValue(packet, for: characteristic, onSubscribedCentrals: [central]) else {
-            updatesBlocked = true
-            return false
-        }
+        guard peripheralManager.updateValue(packet, for: characteristic, onSubscribedCentrals: [central]) else { return false }
         let identity = assignmentMatchByCentralID[central.identifier]?.rawValue ?? "unverified"
-        let idle = noFixCameraIDs.contains(cameraID) ? ", no-fix stream enabled" : ""
-        onEvent?(.log("Insta360 button sent to \(peerLabel(central.identifier)), \(identity)\(idle), sequence \(sequence.value): \(hexString(packet))"))
+        onEvent?(.log("Insta360 button sent to \(peerLabel(central.identifier)), \(identity), sequence \(sequence.value): \(hexString(packet))"))
         sequence.didSend()
         buttonSequenceByPeerID[central.identifier] = sequence
         return true

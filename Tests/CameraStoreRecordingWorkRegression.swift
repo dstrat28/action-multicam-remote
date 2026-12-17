@@ -221,8 +221,8 @@ enum CameraStoreRecordingWorkRegression {
         precondition(store.cameraDiagnosticDetail(for: camera(go.id))?.contains("Start unconfirmed") == true)
         precondition(camera(go.id).recordingState == .unknown)
         precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === peer })
-        precondition(manager.updates.filter { $0.data[3] == 0x86 }.map(\.data) == [Insta360RemoteProtocol.shutterCommand])
-        precondition(manager.updates.contains { $0.data[3] == 0x83 })
+        precondition(manager.updates.map(\.data) == [Insta360RemoteProtocol.shutterCommand],
+            "Only the requested shutter should be sent while awaiting timer feedback")
         let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
         receive(peer, timer)
         await waitUntil("Late GO feedback must clear the warning") {
@@ -244,7 +244,7 @@ enum CameraStoreRecordingWorkRegression {
         store.remove(camera(go.id))
         remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
         precondition(remote.resolveConnectionTimeout(cameraID: go.id) == .waitingForCamera,
-            "A forgotten camera must not reclaim the remote or start idle traffic")
+            "A forgotten camera must not reclaim the remote")
     }
 
     private static func checkWatchCameraReconnect() async {

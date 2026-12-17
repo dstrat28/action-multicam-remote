@@ -164,7 +164,7 @@ enum Insta360RemoteServiceRegression {
         precondition(!interruptedManager.isAdvertising, "Late publication callbacks must not revive an obsolete database")
         for service in interruptedManager.services { interrupted.peripheralManager(interruptedManager, didAdd: service, error: nil) }
         precondition(interruptedManager.isAdvertising)
-        print("Insta360 remote service regressions passed: GO Ultra routing and idle traffic, atomic ATT batches, X3 companion profile/publication, reads, CE82 readiness and unicast backpressure (CoreBluetooth double).")
+        print("Insta360 remote service regressions passed: GO Ultra routing, atomic ATT batches, X3 companion profile/publication, reads, CE82 readiness and unicast backpressure (CoreBluetooth double).")
     }
 
     private static func checkSubscriptionLifecycle() {
@@ -213,8 +213,6 @@ enum Insta360RemoteServiceRegression {
     private static func checkGoUltraPeers() {
         let id = UUID(), name = "GO Ultra ABC123"
         let alias = CBCentral(), unidentified = CBCentral()
-        alias.maximumUpdateValueLength = 509
-        unidentified.maximumUpdateValueLength = 509
         let camera = DiscoveredCamera(id: alias.identifier, name: name, brand: .insta360, model: .insta360GoUltra,
             rssi: -40, capabilities: [.record], connectionState: .discovered, recordingState: .unknown,
             isPaired: false, isSelected: false, lastSeen: Date())
@@ -247,15 +245,12 @@ enum Insta360RemoteServiceRegression {
             if !identified {
                 precondition(remote.resolveConnectionTimeout(cameraID: id) == .waitingForCamera)
                 precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped)
-                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-                precondition(manager.updates.isEmpty, "Unidentified peers must receive neither buttons nor idle traffic")
+                precondition(manager.updates.isEmpty, "Unidentified peers must receive no shutter command")
                 known = camera
                 remote.reconcileDiscoveredPeer(camera)
             }
             precondition(remote.send(.startRecording, to: id, cameraName: name).status == .sent)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-            precondition(manager.updates.contains { $0.data == Insta360RemoteProtocol.shutterCommand })
-            precondition(manager.updates.contains { $0.data[3] == 0x83 })
+            precondition(manager.updates.map(\.data) == [Insta360RemoteProtocol.shutterCommand])
             precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === alias })
             remote.release(cameraID: id)
         }
@@ -303,10 +298,6 @@ enum Insta360RemoteServiceRegression {
     }
 
     private static func checkGoUltra() {
-        let noFix = Insta360RemoteProtocol.noFixPacket(at: Date(timeIntervalSince1970: 0))
-        let expected = Data([0xfc, 0xef, 0xfe, 0x83, 0, 49]) +
-            Data(",26.7,\u{07},$GNRMC,000000.000,V,,,,,,,010170,,,N,V*2E".utf8)
-        precondition(noFix == expected, "No coordinates, no fix, valid payload length and checksum")
         let remote = Insta360RemoteService()
         let go = UUID(), name = "GO Ultra ABC123"
         let sdk = CBCentral(), alias = CBCentral()
@@ -326,20 +317,18 @@ enum Insta360RemoteServiceRegression {
         remote.peripheralManager(manager, central: sdk, didSubscribeTo: notify)
         precondition(remote.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
         remote.peripheralManager(manager, central: alias, didSubscribeTo: notify)
-        manager.acceptsUpdates = false
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        precondition(manager.updates.isEmpty, "A GO Ultra subscription alone must not send any packets")
+        manager.acceptsUpdates = false
         let start = remote.send(.startRecording, to: go, cameraName: name)
         precondition(start.status == .queued)
         remote.peripheralManager(manager, central: alias, didSubscribeTo: notify)
         precondition(completions.isEmpty, "A duplicate subscription must not discard a queued shutter")
         manager.acceptsUpdates = true
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        precondition(manager.updates.isEmpty, "Idle traffic must not jump a queued shutter")
+        precondition(manager.updates.isEmpty, "A queued shutter must wait for Bluetooth readiness")
         remote.peripheralManagerIsReady(toUpdateSubscribers: manager)
         precondition(manager.updates.count == 1 && manager.updates[0].data == Insta360RemoteProtocol.shutterCommand)
         precondition(completions.count == 1 && completions[0].status == .sent)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-        precondition(manager.updates.count > 1 && manager.updates.dropFirst().allSatisfy { $0.data[3] == 0x83 })
         precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === alias })
         let previous = manager.updates.count
         camera = DiscoveredCamera(id: alias.identifier, name: "GO Ultra GHI789", brand: .insta360, model: .insta360GoUltra,
@@ -347,7 +336,6 @@ enum Insta360RemoteServiceRegression {
             isPaired: false, isSelected: false, lastSeen: Date())
         known[alias.identifier] = camera
         remote.reconcileDiscoveredPeer(camera)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         precondition(manager.updates.count == previous && remote.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
         notify.subscribedCentrals = [sdk, alias]
         let restored = Insta360RemoteService()
@@ -366,8 +354,7 @@ enum Insta360RemoteServiceRegression {
             "A serial packet cannot override a conflicting camera identity from discovery")
         let exact = CBCentral(identifier: go)
         restored.peripheralManager(restoredManager, central: exact, didSubscribeTo: notify)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
-        precondition(restoredManager.updates.isEmpty, "MTU too small for optional liveness")
+        precondition(restoredManager.updates.isEmpty)
         precondition(restored.send(.startRecording, to: go, cameraName: name).status == .sent)
         precondition(restoredManager.updates.first?.centrals?.first === exact)
         restored.release(cameraID: go)
@@ -413,7 +400,7 @@ enum Insta360RemoteServiceRegression {
         ])
         precondition(mixed.resolveConnectionTimeout(cameraID: otherID) == .commandReady)
         mixed.peripheralManager(mixedManager, central: alias, didUnsubscribeFrom: mixedNotify)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        precondition(mixedManager.updates.isEmpty, "Unsubscribe stops idle traffic")
+        precondition(mixed.send(.startRecording, to: otherID, cameraName: "GO Ultra JKL012").status == .skipped)
+        precondition(mixedManager.updates.isEmpty)
     }
 }

@@ -239,19 +239,6 @@ enum Insta360RemoteProtocol {
     static let recordingStatusTimeout: TimeInterval = 5
     static let stopFeedbackCooldown: TimeInterval = 5
 
-    /// GPS Remote liveness, using the X4 CE82 envelope. V (void) and
-    /// N (no fix) with blank position/motion fields, never phone location.
-    static func noFixPacket(at now: Date) -> Data {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        let utc = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
-        let body = String(format: "GNRMC,%02d%02d%02d.000,V,,,,,,,%02d%02d%02d,,,N,V",
-                          utc.hour!, utc.minute!, utc.second!, utc.day!, utc.month!, utc.year! % 100)
-        let checksum = body.utf8.reduce(UInt8(0), ^)
-        let payload = Data((",26.7,\u{07},$" + body + String(format: "*%02X", checksum)).utf8)
-        return Data([0xFC, 0xEF, 0xFE, 0x83, 0, UInt8(payload.count)]) + payload
-    }
-
     static func isRecordingTimerPacket(_ data: Data) -> Bool {
         recordingTimeLabel(from: data) != nil
     }

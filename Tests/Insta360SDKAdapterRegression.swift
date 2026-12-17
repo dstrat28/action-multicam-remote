@@ -40,11 +40,13 @@ enum Insta360SDKAdapterRegression {
         commands.options.videoSubMode = 0
         waitUntil { events.connections.last == .connected }
         precondition(commands.modeReadTimeout == 10 && commands.optionRequests.first == [41, 40])
-        precondition(events.updates.last?.currentMode == nil && client.send(.capturePhoto).status == .skipped)
+        precondition(events.updates.last?.currentMode == .photo && client.send(.startRecording).status == .skipped)
         let video = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x60])
         let display = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
         let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
         client.observeOneRStatus(video)
+        precondition(client.send(.capturePhoto).status == .skipped, "A selector immediately invalidates the previous Photo shutter")
+        waitUntil { events.updates.last?.currentMode == nil }
         client.observeOneRStatus(display)
         client.observeOneRStatus(serial)
         let setVideo = client.send(.setMode(.video))
@@ -91,6 +93,18 @@ enum Insta360SDKAdapterRegression {
         replacement.releaseOptions()
         waitUntil { events.results.contains { $0.id == delayed.id && $0.status == .sent } }
         precondition(replacement.modeChanges == 1)
+        client.disconnectManagedConnection()
+
+        // A new, standalone SDK connection must retain normal Photo capture.
+        client.didConnect()
+        let standalone = INSBluetoothManager.instances.last!.commands
+        standalone.options.photoSubMode = 0
+        standalone.options.videoSubMode = 0
+        waitUntil { events.connections.filter { $0 == .connected }.count == 3 }
+        precondition(events.updates.last?.currentMode == .photo)
+        let photo = client.send(.capturePhoto)
+        precondition(photo.status == .queued && standalone.photos == 1 && standalone.starts == 0)
+        waitUntil { events.results.contains { $0.id == photo.id && $0.status == .sent } }
         client.disconnectManagedConnection()
     }
 

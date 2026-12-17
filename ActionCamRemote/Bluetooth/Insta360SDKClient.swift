@@ -59,7 +59,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
     private var nextModeErrorLogAt: TimeInterval = 0
     private var lastModeReadback: String?
     private var oneRFeedback = Insta360OneRModeFeedback()
-    private var usesOneRDisplayMode = false
+    private var usesOneRZeroPair = false
     private let session: Insta360SDKSession
     private let onStatus: (UUID, CameraConnectionState, String?) -> Void
     private let onCameraStatus: (UUID, CameraStatusUpdate) -> Void
@@ -96,13 +96,13 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
     func observeOneRStatus(_ data: Data) {
         guard cameraModel == .insta360OneR, manager != nil else { return }
         oneRFeedback.receive(data, cameraName: cameraName, at: now)
-        if usesOneRDisplayMode { nextStatusAt = 0 }
+        if usesOneRZeroPair { nextStatusAt = 0 }
     }
 
     private func expireOneRModeIfNeeded() {
-        guard usesOneRDisplayMode, session.currentMode != oneRFeedback.mode(at: now) else { return }
+        guard usesOneRZeroPair, session.currentMode != oneRFeedback.modeForZeroPair(at: now) else { return }
         session.invalidateMode()
-        usesOneRDisplayMode = false
+        usesOneRZeroPair = false
     }
 
     func setRecordingElapsedVisible(_ visible: Bool) {
@@ -174,7 +174,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         nextModeErrorLogAt = 0
         lastModeReadback = nil
         oneRFeedback = Insta360OneRModeFeedback()
-        usesOneRDisplayMode = false
+        usesOneRZeroPair = false
         session.end()
         if holdsRuntime {
             holdsRuntime = false
@@ -323,16 +323,13 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                         let videoSubMode = successful.contains(videoType) ? options?.videoSubMode : nil
                         let captureMode: CaptureMode?
                         if self.cameraModel == .insta360OneR, photoSubMode == 0, videoSubMode == 0 {
-                            // Both normal modes have value zero. A ONE R also
-                            // reporting Video on its own display must not show
-                            // a Photo shutter. Without fresh evidence abstain.
-                            captureMode = self.oneRFeedback.mode(at: self.now)
-                            self.usesOneRDisplayMode = captureMode != nil
+                            captureMode = self.oneRFeedback.modeForZeroPair(at: self.now)
+                            self.usesOneRZeroPair = captureMode != nil
                         } else {
                             captureMode = Insta360SDKSession.mode(
                                 photoSubMode: photoSubMode, videoSubMode: videoSubMode)
                             self.oneRFeedback.invalidateMode()
-                            self.usesOneRDisplayMode = false
+                            self.usesOneRZeroPair = false
                         }
                         if self.session.pendingMode != nil || self.cameraModel == .insta360OneR {
                             let fields = successTypes?.map(\.stringValue).joined(separator: ",") ?? "nil"
