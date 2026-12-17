@@ -99,10 +99,7 @@ final class Insta360RemoteService: NSObject {
     }
 
     func requestConnection(cameraID: UUID, cameraName: String) {
-        updateCameraName(cameraName, for: cameraID)
-        if !requestedCameraIDs.contains(cameraID) {
-            requestedCameraIDs.append(cameraID)
-        }
+        registerRequest(cameraID, name: cameraName)
         if sessionIDByCameraID[cameraID] != nil {
             onEvent?(.cameraConnected(cameraID))
             return
@@ -174,10 +171,7 @@ final class Insta360RemoteService: NSObject {
             return false
         }
 
-        updateCameraName(cameraName, for: cameraID)
-        if !requestedCameraIDs.contains(cameraID) {
-            requestedCameraIDs.append(cameraID)
-        }
+        registerRequest(cameraID, name: cameraName)
         pendingWake = WakeRequest(cameraID: cameraID, cameraName: cameraName, beaconUUID: beaconUUID)
         publishAndAdvertiseIfPossible()
         beginPendingWakeIfPossible()
@@ -591,11 +585,15 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
             }
             let cameraID: UUID?
             if let identifier = Insta360RemoteProtocol.cameraIdentifier(from: data) {
+                let peer = request.central.identifier
+                let wasWaiting = subscribers[peer] != nil && cameraIDByCentralID[peer] == nil
                 cameraID = assignCamera(
                     request.central,
                     usingCameraIdentifier: identifier,
                     interaction: "CE81 camera identifier"
                 )
+                // A serial can arrive after both subscriptions have opened.
+                if wasWaiting, cameraID != nil { matchRemainingGoUltra() }
             } else {
                 cameraID = assignCameraIfNeeded(request.central, interaction: "CE81 write")
             }
@@ -613,6 +611,13 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
 }
 
 private extension Insta360RemoteService {
+    func registerRequest(_ cameraID: UUID, name: String) {
+        updateCameraName(name, for: cameraID)
+        if !requestedCameraIDs.contains(cameraID) {
+            requestedCameraIDs.append(cameraID)
+        }
+    }
+
     func updateCameraName(_ name: String, for id: UUID) {
         guard cameraNamesByID.updateValue(name, forKey: id) != name,
               let central = centralByCameraID[id] else { return }
@@ -650,6 +655,18 @@ private extension Insta360RemoteService {
                 _ = assignCameraIfNeeded(central, interaction: "CE82 subscription")
             }
         }
+        matchRemainingGoUltra()
+    }
+
+    // A subscriber checked before the other camera was identified may
+    // now be the only compatible peer for the last GO Ultra request.
+    func matchRemainingGoUltra() {
+        guard requestedCameraIDs.count > 1 else { return }
+        let remaining = requestedCameraIDs.filter { centralByCameraID[$0] == nil }
+        guard remaining.count == 1, let id = remaining.first, isGoUltra(id),
+              let peer = uniqueGoUltraPeer(for: id), let central = subscribers[peer],
+              cameraIdentifierByCentralID[peer] == nil, !requestedCameraIDs.contains(peer) else { return }
+        _ = assignCameraIfNeeded(central, interaction: "remaining GO Ultra request")
     }
 
     func canRepresent(_ camera: DiscoveredCamera?, requestedID: UUID) -> Bool {
@@ -670,9 +687,11 @@ private extension Insta360RemoteService {
 
     // One requested camera can still have several possible subscribers.
     // Never let dictionary iteration decide which one gets a shutter toggle.
-    func uniqueGoUltraPeer(for cameraID: UUID, including peer: UUID) -> UUID? {
+    func uniqueGoUltraPeer(for cameraID: UUID, including peer: UUID? = nil) -> UUID? {
         let expected = cameraNamesByID[cameraID].flatMap(Insta360RemoteProtocol.wakeIdentifier)
-        let candidates = Set(subscribers.keys).union([peer]).filter { id in
+        var peers = Set(subscribers.keys)
+        if let peer { peers.insert(peer) }
+        let candidates = peers.filter { id in
             guard id == peer || cameraIDByCentralID[id] == nil,
                   canMatchByFallback(id, cameraID: cameraID) else { return false }
             if let serial = cameraIdentifierByCentralID[id] { return serial == expected }
