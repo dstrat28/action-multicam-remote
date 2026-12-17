@@ -58,6 +58,9 @@ final class Insta360RemoteService: NSObject {
     // An overlapping subscription cannot be a rotated ID for a camera
     // that just left. A matching CE81 serial can still identify it.
     private var excludedFallbacksByPeer: [UUID: Set<UUID>] = [:]
+    // An ambiguous subscription can revoke an assignment before the peer
+    // that received Start actually unsubscribes.
+    private var startedCameraIDByPeer: [UUID: UUID] = [:]
     private var lastActivityByCentralID: [UUID: Date] = [:]
     private var lastLoggedWriteByCentralID: [UUID: [Data: Date]] = [:]
     private var reportedActiveCameraIDs: Set<UUID> = []
@@ -487,15 +490,17 @@ extension Insta360RemoteService: CBPeripheralManagerDelegate {
         lastActivityByCentralID.removeValue(forKey: central.identifier)
         lastLoggedWriteByCentralID.removeValue(forKey: central.identifier)
         cameraIdentifierByCentralID.removeValue(forKey: central.identifier)
+        let startedID = startedCameraIDByPeer.removeValue(forKey: central.identifier)
         guard let cameraID = cameraIDByCentralID.removeValue(forKey: central.identifier) else {
+            if let startedID, centralByCameraID[startedID] == nil {
+                excludeFallbacks(for: startedID)
+            }
             onEvent?(.log("Insta360 peer \(peer) was not assigned when it unsubscribed."))
             return
         }
         if let match = assignmentMatchByCentralID.removeValue(forKey: central.identifier),
            match != .requestOrderFallback || isUniquelyNamedGoUltra(central.identifier, for: cameraID) {
-            for remaining in subscribers.keys {
-                excludedFallbacksByPeer[remaining, default: []].insert(cameraID)
-            }
+            excludeFallbacks(for: cameraID)
         }
         reportedActiveCameraIDs.remove(cameraID)
         centralByCameraID.removeValue(forKey: cameraID)
@@ -678,6 +683,12 @@ private extension Insta360RemoteService {
               Insta360CameraNameClassifier.isCredibleCameraName(name) else { return true }
         return Insta360RemoteProtocol.wakeIdentifier(from: name) ==
             Insta360RemoteProtocol.wakeIdentifier(from: camera.name)
+    }
+
+    func excludeFallbacks(for cameraID: UUID) {
+        for peer in subscribers.keys {
+            excludedFallbacksByPeer[peer, default: []].insert(cameraID)
+        }
     }
 
     func canMatchByFallback(_ peer: UUID, cameraID: UUID) -> Bool {
@@ -909,6 +920,7 @@ private extension Insta360RemoteService {
         cameraIdentifierByCentralID.removeAll()
         subscribers.removeAll()
         excludedFallbacksByPeer.removeAll()
+        startedCameraIDByPeer.removeAll()
         lastActivityByCentralID.removeAll()
         lastLoggedWriteByCentralID.removeAll()
         reportedActiveCameraIDs.removeAll()
@@ -1230,6 +1242,11 @@ private extension Insta360RemoteService {
     }
 
     func noteCommandSent(_ command: CameraCommand, to peer: UUID) {
+        if command == .startRecording {
+            startedCameraIDByPeer[peer] = cameraIDByCentralID[peer]
+        } else if command == .stopRecording {
+            startedCameraIDByPeer[peer] = nil
+        }
         switch command {
         case .startRecording, .stopRecording, .capturePhoto, .toggleRecording:
             recordingStatusByPeerID[peer, default: Insta360RemoteRecordingStatus()].shutterSent(at: Date())

@@ -11,6 +11,7 @@ enum Insta360RemoteServiceRegression {
         checkGoUltraPeers()
         checkTwoGoUltras()
         checkProvisionalShutterState()
+        checkUnidentifiedDeparture()
         checkOverlappingSubscriptions()
         checkUpdatedCameraName()
         let remote = Insta360RemoteService()
@@ -337,6 +338,52 @@ enum Insta360RemoteServiceRegression {
                 for (update, peer) in zip(manager.updates, [first, second, second, first]) {
                     precondition(update.centrals?.count == 1 && update.centrals?.first === peer)
                 }
+            }
+        }
+    }
+
+    private static func checkUnidentifiedDeparture() {
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+        for queued in [false, true] {
+            for originalLeaves in [false, true] {
+                let remote = Insta360RemoteService()
+                let id = UUID(), name = "GO Ultra ABC123"
+                let original = CBCentral(), other = CBCentral()
+                remote.requestConnection(cameraID: id, cameraName: name)
+                let manager = CBPeripheralManager.instances.last!
+                let service = manager.services[0]
+                let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+                let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+                func receive(_ data: Data, from peer: CBCentral) {
+                    let request = CBATTRequest(central: peer, characteristic: write, offset: 0, value: data)
+                    remote.peripheralManager(manager, didReceiveWrite: [request])
+                }
+                func stop() -> Bool { remote.send(.stopRecording, to: id, cameraName: name).status == .sent }
+                remote.peripheralManager(manager, central: original, didSubscribeTo: notify)
+                manager.acceptsUpdates = !queued
+                let start = remote.send(.startRecording, to: id, cameraName: name)
+                precondition(start.status == (queued ? .queued : .sent))
+                if queued {
+                    manager.acceptsUpdates = true
+                    remote.peripheralManagerIsReady(toUpdateSubscribers: manager)
+                }
+                receive(timer, from: original)
+                remote.peripheralManager(manager, central: other, didSubscribeTo: notify)
+                receive(timer, from: other)
+                precondition(!stop())
+                let remaining = originalLeaves ? other : original
+                remote.peripheralManager(manager, central: originalLeaves ? original : other, didUnsubscribeFrom: notify)
+                receive(timer, from: remaining)
+                if originalLeaves {
+                    remote.requestConnection(cameraID: id, cameraName: name)
+                    precondition(!stop(), "An overlapping subscriber cannot inherit Stop from an unidentified peer")
+                    receive(serial, from: remaining)
+                }
+                precondition(stop())
+                precondition(manager.updates.count == 2)
+                precondition(manager.updates.first?.centrals?.first === original)
+                precondition(manager.updates.last?.centrals?.first === remaining)
             }
         }
     }
