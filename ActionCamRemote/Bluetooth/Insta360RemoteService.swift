@@ -1192,10 +1192,13 @@ private extension Insta360RemoteService {
     }
 
     func handleStatusPacket(_ data: Data, peer: UUID, cameraID: UUID?) {
-        // A timer can precede identification. Remember it for this physical
-        // peer but never publish it for an unassigned or released camera.
-        guard cameraID != nil || subscribers[peer] != nil,
-              let timer = Insta360RemoteProtocol.recordingTimeLabel(from: data) else { return }
+        guard let timer = Insta360RemoteProtocol.recordingTimeLabel(from: data) else { return }
+        if cameraID == nil, subscribers[peer] == nil {
+            // GO Ultra routing can defer assignment until a serial arrives.
+            // A timer may precede both that serial and the CE82 subscription.
+            guard requestedCameraIDs.contains(where: isGoUltra) else { return }
+            startStatusTimerIfNeeded()
+        }
         var status = recordingStatusByPeerID[peer] ?? Insta360RemoteRecordingStatus()
         let changed = status.observeTimer(at: Date())
         recordingStatusByPeerID[peer] = status
@@ -1221,9 +1224,13 @@ private extension Insta360RemoteService {
     }
 
     func expireRecordingTimers(now: Date = Date()) {
-        for cameraID in requestedCameraIDs {
-            guard let peer = centralByCameraID[cameraID]?.identifier,
-                  var status = recordingStatusByPeerID[peer], status.expire(at: now) else { continue }
+        for (peer, var status) in recordingStatusByPeerID {
+            guard status.expire(at: now) else { continue }
+            guard let cameraID = cameraIDByCentralID[peer], requestedCameraIDs.contains(cameraID) else {
+                // Unidentified peers may never subscribe or send a disconnect.
+                recordingStatusByPeerID.removeValue(forKey: peer)
+                continue
+            }
             recordingStatusByPeerID[peer] = status
             onEvent?(.cameraStatus(cameraID, CameraStatusUpdate(recordingState: .unknown)))
             let name = cameraNamesByID[cameraID] ?? "Insta360 camera"

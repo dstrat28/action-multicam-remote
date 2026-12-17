@@ -380,7 +380,18 @@ enum Insta360RemoteServiceRegression {
         mixed.peripheralManager(mixedManager, didAdd: mixedService, error: nil)
         let mixedNotify = mixedService.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
         let mixedWrite = mixedService.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        var recordingIDs: [UUID] = []
+        mixed.onEvent = {
+            if case let .cameraStatus(id, update) = $0, update.recordingState == .recording {
+                recordingIDs.append(id)
+            }
+        }
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        mixed.peripheralManager(mixedManager, didReceiveWrite: [
+            CBATTRequest(central: alias, characteristic: mixedWrite, offset: 0, value: timer)
+        ])
         mixed.peripheralManager(mixedManager, central: alias, didSubscribeTo: mixedNotify)
+        precondition(recordingIDs.isEmpty, "An early timer cannot identify the camera")
         precondition(mixed.send(.startRecording, to: go, cameraName: name).status == .skipped)
         precondition(mixedManager.updates.isEmpty)
         let identifier = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("JKL012".utf8)
@@ -389,6 +400,9 @@ enum Insta360RemoteServiceRegression {
         ])
         precondition(mixed.resolveConnectionTimeout(cameraID: go) == .waitingForCamera)
         precondition(mixed.resolveConnectionTimeout(cameraID: otherID) == .commandReady)
+        precondition(recordingIDs == [otherID])
+        precondition(mixed.send(.startRecording, to: otherID, cameraName: "GO Ultra JKL012").status == .skipped,
+            "A timer before both identification and subscription must block a second Start toggle")
         let unknown = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("XYZ999".utf8)
         mixed.peripheralManager(mixedManager, didReceiveWrite: [
             CBATTRequest(central: alias, characteristic: mixedWrite, offset: 0, value: unknown)
