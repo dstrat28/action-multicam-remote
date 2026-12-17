@@ -120,9 +120,10 @@ explicit capture commands verified against published examples. Other models use
 GPS Remote emulation. GPS Remote button sequences start at zero per connection,
 advance by two, wrap at 256, and advance only after CoreBluetooth accepts a
 notification. A backpressured command therefore retains the correct sequence.
-Counters are separate for every camera and reset when its physical subscription
-ends. Fresh timer feedback received before the command channel opens still
-counts. Repeated subscription callbacks preserve pending commands and cooldowns.
+Each Bluetooth peer keeps its own counter and shutter cooldown until its
+physical subscription ends. A recording timer received before identification
+or before the command channel opens still counts for that peer.
+Repeated subscription callbacks preserve pending commands and cooldowns.
 Disconnect stops idle traffic, discards queued buttons and keeps the camera
 disconnected when Multicam returns to the foreground. If the physical link
 is still open, Connect reuses it and preserves the counter and cooldown.
@@ -163,11 +164,12 @@ during subscription, restoration and serial identification. SDK and
 direct-control cameras are excluded from GPS Remote assignment. A conflicting
 model, serial or route releases the assignment and discards queued commands.
 If several cameras could match and one is a GO Ultra, the app waits for
-the peer to identify itself. When several Bluetooth peers could represent one
-GO Ultra after restoration, a unique matching camera name and serial take
-priority. If the choice remains ambiguous the app holds both shutter and idle
-traffic until identification. One eligible peer for one camera can still
-receive a provisional assignment. A successful BLE write alone cannot identify
+the peer to identify itself. For both live and restored connections, one
+eligible peer for one GO Ultra can receive a provisional assignment. A new
+subscriber or a later advertisement can change that match. A unique matching
+camera name and serial take priority. If the choice is ambiguous, the app
+stops idle traffic and waits for identification. It discards queued commands
+when the match changes. A successful BLE write alone cannot identify
 the camera or confirm recording.
 
 Multicam has not been tested on Insta360 hardware. Host checks replay documented

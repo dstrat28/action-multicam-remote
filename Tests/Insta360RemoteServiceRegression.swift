@@ -8,7 +8,8 @@ enum Insta360RemoteServiceRegression {
     static func main() {
         checkSubscriptionLifecycle()
         checkGoUltra()
-        checkRestoredGoUltraPeers()
+        checkGoUltraPeers()
+        checkProvisionalShutterState()
         let remote = Insta360RemoteService()
         let cameraID = UUID()
         var active: [UUID] = []
@@ -209,7 +210,7 @@ enum Insta360RemoteServiceRegression {
         precondition(manager.updates.map(\.data) == Array(repeating: Insta360RemoteProtocol.shutterCommand, count: 2))
     }
 
-    private static func checkRestoredGoUltraPeers() {
+    private static func checkGoUltraPeers() {
         let id = UUID(), name = "GO Ultra ABC123"
         let alias = CBCentral(), unidentified = CBCentral()
         alias.maximumUpdateValueLength = 509
@@ -217,17 +218,33 @@ enum Insta360RemoteServiceRegression {
         let camera = DiscoveredCamera(id: alias.identifier, name: name, brand: .insta360, model: .insta360GoUltra,
             rssi: -40, capabilities: [.record], connectionState: .discovered, recordingState: .unknown,
             isPaired: false, isSelected: false, lastSeen: Date())
-        for knownAtRestore in [true, false] {
+        for (restored, identified) in [(true, true), (true, false), (false, true), (false, false)] {
             let remote = Insta360RemoteService()
-            var known = knownAtRestore ? camera : nil
+            var known = identified ? camera : nil
+            var completions: [CameraCommandResult] = []
+            remote.onEvent = { if case let .commandCompleted(result) = $0 { completions.append(result) } }
             remote.knownCameraForPeer = { $0 == alias.identifier ? known : nil }
             remote.requestConnection(cameraID: id, cameraName: name)
             let manager = CBPeripheralManager.instances.last!
             let service = manager.services[0]
             let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") } as! CBMutableCharacteristic
-            notify.subscribedCentrals = [unidentified, alias]
-            remote.peripheralManager(manager, willRestoreState: [CBPeripheralManagerRestoredStateServicesKey: [service]])
-            if !knownAtRestore {
+            if restored {
+                notify.subscribedCentrals = [unidentified, alias]
+                remote.peripheralManager(manager, willRestoreState: [CBPeripheralManagerRestoredStateServicesKey: [service]])
+            } else {
+                remote.peripheralManager(manager, didAdd: service, error: nil)
+                remote.peripheralManager(manager, central: unidentified, didSubscribeTo: notify)
+                manager.acceptsUpdates = false
+                let queued = remote.send(.startRecording, to: id, cameraName: name)
+                precondition(queued.status == .queued)
+                remote.peripheralManager(manager, central: alias, didSubscribeTo: notify)
+                manager.acceptsUpdates = true
+                remote.peripheralManagerIsReady(toUpdateSubscribers: manager)
+                precondition(completions.count == 1 && completions[0].id == queued.id && completions[0].status == .skipped,
+                    "Never deliver a queued shutter after the provisional match changes")
+                precondition(manager.updates.isEmpty)
+            }
+            if !identified {
                 precondition(remote.resolveConnectionTimeout(cameraID: id) == .waitingForCamera)
                 precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped)
                 RunLoop.main.run(until: Date().addingTimeInterval(0.2))
@@ -242,6 +259,47 @@ enum Insta360RemoteServiceRegression {
             precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === alias })
             remote.release(cameraID: id)
         }
+    }
+
+    private static func checkProvisionalShutterState() {
+        let remote = Insta360RemoteService()
+        let id = UUID(), name = "GO Ultra ABC123"
+        let first = CBCentral(), second = CBCentral()
+        remote.requestConnection(cameraID: id, cameraName: name)
+        let manager = CBPeripheralManager.instances.last!
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        func receive(_ peer: CBCentral, _ data: Data) {
+            remote.peripheralManager(manager, didReceiveWrite: [
+                CBATTRequest(central: peer, characteristic: write, offset: 0, value: data)
+            ])
+        }
+        remote.peripheralManager(manager, central: first, didSubscribeTo: notify)
+        precondition(remote.send(.startRecording, to: id, cameraName: name).status == .sent)
+        remote.peripheralManager(manager, central: second, didSubscribeTo: notify)
+        precondition(remote.resolveConnectionTimeout(cameraID: id) == .waitingForCamera)
+        let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+        let timer = Data([0xfe, 0xef, 0xfe, 0x10, 0x80, 12, 0, 0, 0x46, 0]) + Data("00:00:07".utf8)
+        receive(second, timer)
+        receive(first, serial)
+        precondition(remote.resolveConnectionTimeout(cameraID: id) == .commandReady)
+        precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped,
+            "Reidentifying the same subscriber must preserve its shutter cooldown")
+        precondition(remote.send(.stopRecording, to: id, cameraName: name).status == .skipped,
+            "A different subscriber's timer cannot authorize Stop")
+        receive(first, timer)
+        precondition(remote.send(.stopRecording, to: id, cameraName: name).status == .sent)
+        precondition(manager.updates.map { $0.data[4] } == [0, 2])
+        precondition(manager.updates.allSatisfy { $0.centrals?.first === first })
+
+        remote.peripheralManager(manager, central: first, didUnsubscribeFrom: notify)
+        receive(second, serial)
+        precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped,
+            "A timer received while waiting for identification must protect the recording")
+        precondition(remote.send(.stopRecording, to: id, cameraName: name).status == .sent)
+        precondition(manager.updates.last?.centrals?.first === second && manager.updates.last?.data[4] == 0)
     }
 
     private static func checkGoUltra() {
