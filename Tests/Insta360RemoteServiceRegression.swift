@@ -10,6 +10,8 @@ enum Insta360RemoteServiceRegression {
         checkGoUltra()
         checkGoUltraPeers()
         checkProvisionalShutterState()
+        checkOverlappingSubscriptions()
+        checkUpdatedCameraName()
         let remote = Insta360RemoteService()
         let cameraID = UUID()
         var active: [UUID] = []
@@ -290,11 +292,87 @@ enum Insta360RemoteServiceRegression {
         precondition(manager.updates.allSatisfy { $0.centrals?.first === first })
 
         remote.peripheralManager(manager, central: first, didUnsubscribeFrom: notify)
+        receive(second, timer)
+        precondition(remote.send(.stopRecording, to: id, cameraName: name).status == .skipped,
+            "A timer from an overlapping subscriber cannot claim the departed camera")
         receive(second, serial)
         precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped,
             "A timer received while waiting for identification must protect the recording")
         precondition(remote.send(.stopRecording, to: id, cameraName: name).status == .sent)
         precondition(manager.updates.last?.centrals?.first === second && manager.updates.last?.data[4] == 0)
+    }
+
+    private static func checkOverlappingSubscriptions() {
+        let id = UUID(), name = "GO Ultra ABC123"
+        for restored in [false, true] {
+            let remote = Insta360RemoteService()
+            remote.requestConnection(cameraID: id, cameraName: name)
+            let manager = CBPeripheralManager.instances.last!
+            let service = manager.services[0]
+            let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") } as! CBMutableCharacteristic
+            let exact = CBCentral(identifier: id), other = CBCentral()
+            if restored {
+                notify.subscribedCentrals = [other, exact]
+                remote.peripheralManager(manager, willRestoreState: [CBPeripheralManagerRestoredStateServicesKey: [service]])
+            } else {
+                remote.peripheralManager(manager, didAdd: service, error: nil)
+                remote.peripheralManager(manager, central: exact, didSubscribeTo: notify)
+                remote.peripheralManager(manager, central: other, didSubscribeTo: notify)
+            }
+            precondition(remote.send(.startRecording, to: id, cameraName: name).status == .sent)
+            remote.peripheralManager(manager, central: exact, didUnsubscribeFrom: notify)
+            remote.requestConnection(cameraID: id, cameraName: name)
+            remote.peripheralManager(manager, central: other, didSubscribeTo: notify)
+            precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped)
+            precondition(manager.updates.count == 1 && manager.updates.first?.centrals?.first === exact)
+
+            // A different camera can still use this subscriber, even with a rotated ID.
+            let secondID = UUID(), secondName = "GO Ultra DEF456"
+            remote.requestConnection(cameraID: secondID, cameraName: secondName)
+            precondition(remote.send(.startRecording, to: secondID, cameraName: secondName).status == .sent)
+            precondition(manager.updates.last?.centrals?.first === other)
+
+            // A fresh physical subscription can again be the only compatible peer.
+            remote.peripheralManager(manager, central: other, didUnsubscribeFrom: notify)
+            remote.release(cameraID: secondID)
+            remote.peripheralManager(manager, central: other, didSubscribeTo: notify)
+            precondition(remote.send(.startRecording, to: id, cameraName: name).status == .sent)
+        }
+    }
+
+    private static func checkUpdatedCameraName() {
+        let remote = Insta360RemoteService()
+        let id = UUID(), alias = CBCentral()
+        var camera = DiscoveredCamera(id: id, name: "GO Ultra", brand: .insta360, model: .insta360GoUltra,
+            rssi: -40, capabilities: [.record], connectionState: .connecting, recordingState: .unknown,
+            isPaired: true, isSelected: true, lastSeen: Date())
+        remote.knownCameraForPeer = { $0 == id ? camera : nil }
+        remote.requestConnection(cameraID: id, cameraName: camera.name)
+        let manager = CBPeripheralManager.instances.last!
+        let service = manager.services[0]
+        remote.peripheralManager(manager, didAdd: service, error: nil)
+        let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let write = service.characteristics!.first { $0.uuid == CBUUID(string: "CE81") }!
+        let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+        remote.peripheralManager(manager, didReceiveWrite: [
+            CBATTRequest(central: alias, characteristic: write, offset: 0, value: serial)
+        ])
+        remote.peripheralManager(manager, central: alias, didSubscribeTo: notify)
+        precondition(remote.commandSessionID(for: id) == nil)
+
+        camera.name = "GO Ultra ABC123"
+        remote.reconcileDiscoveredPeer(camera)
+        manager.acceptsUpdates = false
+        let start = remote.send(.startRecording, to: id, cameraName: camera.name)
+        precondition(start.status == .queued, "A later full name should resolve the waiting serial")
+        var completions: [CameraCommandResult] = []
+        remote.onEvent = { if case let .commandCompleted(result) = $0 { completions.append(result) } }
+        camera.name = "GO Ultra DEF456"
+        remote.reconcileDiscoveredPeer(camera)
+        manager.acceptsUpdates = true
+        remote.peripheralManagerIsReady(toUpdateSubscribers: manager)
+        precondition(manager.updates.isEmpty && remote.commandSessionID(for: id) == nil)
+        precondition(completions.count == 1 && completions[0].id == start.id && completions[0].status == .skipped)
     }
 
     private static func checkGoUltra() {
