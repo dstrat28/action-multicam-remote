@@ -155,27 +155,6 @@ enum Insta360RemoteProtocolRegression {
             Insta360RemoteAssignmentMatch.exactPeerIdentifier.authorityRank
                 > Insta360RemoteAssignmentMatch.requestOrderFallback.authorityRank
         )
-        precondition(
-            Insta360RemoteAssignmentStrategy.assignment(
-                peerIdentifier: secondCameraID,
-                requestedCameraIDs: [firstCameraID, secondCameraID],
-                assignedCameraIDs: []
-            ) == Insta360RemoteAssignment(cameraID: secondCameraID, match: .exactPeerIdentifier)
-        )
-        precondition(
-            Insta360RemoteAssignmentStrategy.assignment(
-                peerIdentifier: UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
-                requestedCameraIDs: [firstCameraID, secondCameraID],
-                assignedCameraIDs: [firstCameraID]
-            ) == Insta360RemoteAssignment(cameraID: secondCameraID, match: .requestOrderFallback)
-        )
-        precondition(
-            Insta360RemoteAssignmentStrategy.assignment(
-                peerIdentifier: firstCameraID,
-                requestedCameraIDs: [firstCameraID],
-                assignedCameraIDs: [firstCameraID]
-            ) == nil
-        )
 
         precondition(
             Insta360RemoteProtocol.shutterCommand

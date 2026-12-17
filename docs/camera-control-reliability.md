@@ -163,9 +163,12 @@ during subscription, restoration and serial identification. SDK and
 direct-control cameras are excluded from GPS Remote assignment. A conflicting
 model, serial or route releases the assignment and discards queued commands.
 If several cameras could match and one is a GO Ultra, the app waits for
-the peer to identify itself. A single candidate can still receive a provisional
-assignment. A successful BLE write alone cannot identify the camera or confirm
-recording.
+the peer to identify itself. When several Bluetooth peers could represent one
+GO Ultra after restoration, a unique matching camera name and serial take
+priority. If the choice remains ambiguous the app holds both shutter and idle
+traffic until identification. One eligible peer for one camera can still
+receive a provisional assignment. A successful BLE write alone cannot identify
+the camera or confirm recording.
 
 Multicam has not been tested on Insta360 hardware. Host checks replay documented
 packets and exercise parser boundaries, command correlation, timeouts, fallback

@@ -124,11 +124,18 @@ final class Insta360RemoteService: NSObject {
     // A camera using the SDK can also write to our advertised remote. Its
     // CoreBluetooth ID must never consume another camera's remote request.
     func reconcileDiscoveredPeer(_ camera: DiscoveredCamera) {
-        guard let assignedID = cameraIDByCentralID[camera.id],
-              let central = centralByCameraID[assignedID],
-              !canRepresent(camera, requestedID: assignedID) else { return }
-        unassign(central, from: assignedID, notifyDisconnected: true,
-                 reason: "discovery identified a different camera or control route")
+        if let assignedID = cameraIDByCentralID[camera.id],
+           let central = centralByCameraID[assignedID],
+           !canRepresent(camera, requestedID: assignedID) {
+            unassign(central, from: assignedID, notifyDisconnected: true,
+                     reason: "discovery identified a different camera or control route")
+        }
+        // Restoration can precede the first advertisement identifying a peer.
+        if let central = restoredCentralsByID[camera.id], cameraIDByCentralID[camera.id] == nil,
+           camera.model == .insta360GoUltra, Insta360CameraNameClassifier.isCredibleCameraName(camera.name),
+           requestedCameraIDs.contains(where: { centralByCameraID[$0] == nil && isGoUltra($0) }) {
+            _ = assignCameraIfNeeded(central, interaction: "restored camera discovery")
+        }
     }
 
     func release(cameraID: UUID) {
@@ -626,6 +633,26 @@ private extension Insta360RemoteService {
             Insta360RemoteProtocol.wakeIdentifier(from: camera.name)
     }
 
+    // One requested camera can still have several possible subscribers.
+    // Never let dictionary iteration decide which one gets a shutter toggle.
+    func uniqueGoUltraPeer(for cameraID: UUID, including peer: UUID) -> UUID? {
+        let expected = cameraNamesByID[cameraID].flatMap(Insta360RemoteProtocol.wakeIdentifier)
+        let candidates = subscribedCentralIDs.union([peer]).filter { id in
+            guard cameraIDByCentralID[id] == nil,
+                  canRepresent(knownCameraForPeer?(id), requestedID: cameraID) else { return false }
+            if let serial = cameraIdentifierByCentralID[id] { return serial == expected }
+            return true
+        }
+        let identified = candidates.filter { id in
+            if cameraIdentifierByCentralID[id] != nil { return true }
+            guard let name = knownCameraForPeer?(id)?.name else { return false }
+            return Insta360CameraNameClassifier.isCredibleCameraName(name)
+                && Insta360RemoteProtocol.wakeIdentifier(from: name) == expected
+        }
+        let matches = identified.isEmpty ? candidates : identified
+        return matches.count == 1 ? matches.first : nil
+    }
+
     func assignCameraIfNeeded(_ central: CBCentral, interaction: String) -> UUID? {
         let known = knownCameraForPeer?(central.identifier)
         if let known, known.model != .unknown, !known.usesInsta360GPSRemote { return nil }
@@ -670,21 +697,17 @@ private extension Insta360RemoteService {
         let candidates = requestedCameraIDs.filter { id in
             centralByCameraID[id] == nil && canRepresent(known, requestedID: id)
         }
-        if candidates.count > 1, candidates.contains(where: isGoUltra) {
-            onEvent?(.log("Insta360 peer \(peer) could match multiple cameras. Waiting for its identifier before assigning GO Ultra controls."))
+        if let go = candidates.first(where: isGoUltra),
+           candidates.count > 1 || uniqueGoUltraPeer(for: go, including: central.identifier) != central.identifier {
+            onEvent?(.log("Waiting for a unique GO Ultra camera and peer match before assigning \(peer)."))
             return nil
         }
-        guard let assignment = Insta360RemoteAssignmentStrategy.assignment(
-            peerIdentifier: central.identifier,
-            requestedCameraIDs: candidates,
-            assignedCameraIDs: Set(centralByCameraID.keys)
-        ) else {
+        guard let cameraID = candidates.first else {
             onEvent?(.log("Unassigned Insta360 peer \(peer) initiated a \(interaction)."))
             return nil
         }
-
-        attach(central, assignment: assignment, interaction: interaction)
-        return assignment.cameraID
+        attach(central, assignment: .init(cameraID: cameraID, match: .requestOrderFallback), interaction: interaction)
+        return cameraID
     }
 
     func assignCamera(

@@ -224,28 +224,6 @@ enum Insta360RemoteAssignmentStrategy {
             return Insta360RemoteProtocol.wakeIdentifier(from: cameraName) == identifier
         }
     }
-
-    static func assignment(
-        peerIdentifier: UUID,
-        requestedCameraIDs: [UUID],
-        assignedCameraIDs: Set<UUID>
-    ) -> Insta360RemoteAssignment? {
-        if requestedCameraIDs.contains(peerIdentifier),
-           !assignedCameraIDs.contains(peerIdentifier) {
-            return Insta360RemoteAssignment(
-                cameraID: peerIdentifier,
-                match: .exactPeerIdentifier
-            )
-        }
-
-        guard let cameraID = requestedCameraIDs.first(where: { !assignedCameraIDs.contains($0) }) else {
-            return nil
-        }
-        return Insta360RemoteAssignment(
-            cameraID: cameraID,
-            match: .requestOrderFallback
-        )
-    }
 }
 
 enum Insta360RemoteProtocol {

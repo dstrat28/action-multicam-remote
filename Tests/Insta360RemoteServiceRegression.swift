@@ -8,6 +8,7 @@ enum Insta360RemoteServiceRegression {
     static func main() {
         checkSubscriptionLifecycle()
         checkGoUltra()
+        checkRestoredGoUltraPeers()
         let remote = Insta360RemoteService()
         let cameraID = UUID()
         var active: [UUID] = []
@@ -102,14 +103,25 @@ enum Insta360RemoteServiceRegression {
         // Other models retain CE80 only. Adding X3 must preserve that CE80 and
         // any existing subscribers rather than replacing their service.
         let other = Insta360RemoteService()
-        other.requestConnection(cameraID: UUID(), cameraName: "Ace Pro 2 DEF456")
+        let aceID = UUID(), x3ID = UUID()
+        other.requestConnection(cameraID: aceID, cameraName: "Ace Pro 2 DEF456")
         let otherManager = CBPeripheralManager.instances.last!
         precondition(otherManager.services.count == 1)
         let existing = otherManager.services[0]
         other.peripheralManager(otherManager, didAdd: existing, error: nil)
         precondition(otherManager.isAdvertising)
-        other.requestConnection(cameraID: UUID(), cameraName: "X3 ABC123")
+        other.requestConnection(cameraID: x3ID, cameraName: "X3 ABC123")
         precondition(otherManager.services.count == 2 && otherManager.services[0] === existing && !otherManager.isAdvertising)
+        other.peripheralManager(otherManager, didAdd: otherManager.services[1], error: nil)
+        let otherNotify = existing.characteristics!.first { $0.uuid == CBUUID(string: "CE82") }!
+        let x3 = CBCentral(identifier: x3ID), ace = CBCentral()
+        for peer in [x3, ace, CBCentral()] {
+            other.peripheralManager(otherManager, central: peer, didSubscribeTo: otherNotify)
+        }
+        precondition(other.send(.startRecording, to: x3ID, cameraName: "X3 ABC123").status == .sent)
+        precondition(other.send(.startRecording, to: aceID, cameraName: "Ace Pro 2 DEF456").status == .sent)
+        precondition(otherManager.updates[0].centrals?.first === x3 && otherManager.updates[1].centrals?.first === ace,
+            "Respect the exact ID first, then assign only an available camera in request order")
 
         // Upgrade a restored CE80 database without tearing down CE80. A fully
         // restored profile must not add duplicate services on the next request.
@@ -195,6 +207,41 @@ enum Insta360RemoteServiceRegression {
         remote.peripheralManager(manager, central: peer, didSubscribeTo: notify)
         precondition(remote.send(.startRecording, to: id, cameraName: name).status == .sent)
         precondition(manager.updates.map(\.data) == Array(repeating: Insta360RemoteProtocol.shutterCommand, count: 2))
+    }
+
+    private static func checkRestoredGoUltraPeers() {
+        let id = UUID(), name = "GO Ultra ABC123"
+        let alias = CBCentral(), unidentified = CBCentral()
+        alias.maximumUpdateValueLength = 509
+        unidentified.maximumUpdateValueLength = 509
+        let camera = DiscoveredCamera(id: alias.identifier, name: name, brand: .insta360, model: .insta360GoUltra,
+            rssi: -40, capabilities: [.record], connectionState: .discovered, recordingState: .unknown,
+            isPaired: false, isSelected: false, lastSeen: Date())
+        for knownAtRestore in [true, false] {
+            let remote = Insta360RemoteService()
+            var known = knownAtRestore ? camera : nil
+            remote.knownCameraForPeer = { $0 == alias.identifier ? known : nil }
+            remote.requestConnection(cameraID: id, cameraName: name)
+            let manager = CBPeripheralManager.instances.last!
+            let service = manager.services[0]
+            let notify = service.characteristics!.first { $0.uuid == CBUUID(string: "CE82") } as! CBMutableCharacteristic
+            notify.subscribedCentrals = [unidentified, alias]
+            remote.peripheralManager(manager, willRestoreState: [CBPeripheralManagerRestoredStateServicesKey: [service]])
+            if !knownAtRestore {
+                precondition(remote.resolveConnectionTimeout(cameraID: id) == .waitingForCamera)
+                precondition(remote.send(.startRecording, to: id, cameraName: name).status == .skipped)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+                precondition(manager.updates.isEmpty, "Unidentified peers must receive neither buttons nor idle traffic")
+                known = camera
+                remote.reconcileDiscoveredPeer(camera)
+            }
+            precondition(remote.send(.startRecording, to: id, cameraName: name).status == .sent)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            precondition(manager.updates.contains { $0.data == Insta360RemoteProtocol.shutterCommand })
+            precondition(manager.updates.contains { $0.data[3] == 0x83 })
+            precondition(manager.updates.allSatisfy { $0.centrals?.count == 1 && $0.centrals?.first === alias })
+            remote.release(cameraID: id)
+        }
     }
 
     private static func checkGoUltra() {
