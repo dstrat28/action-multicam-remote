@@ -183,8 +183,9 @@ exclusion or Cloud provisioning.
 
 ## Camera and command scope
 
-The complete official iOS list uses the SDK: X6, X5, X4 Air, X4, X3, X2, ONE X,
+The configured panoramic-camera list uses the SDK: X6, X5, X4 Air, X4, X3, X2, ONE X,
 ONE R, ONE RS, and ONE RS 1-Inch. Ace and GO models retain GPS Remote control.
+The [general SDK support guide](https://onlinemanual.insta360.com/developer/en-us/resource/sdk) includes ONE R, but the [iOS 1.11.3 release listing](https://www.insta360.com/developer/home) omits it. Treat ONE R SDK support as experimental rather than guaranteed.
 Eligibility is not physical-camera validation. Discovery also recognizes the
 ONE X2 alias and ONE RS 1-Inch 360 Edition name.
 In SDK-free builds, SDK-only models remain unavailable and never prepare a
@@ -261,6 +262,30 @@ Earlier selector evidence is discarded when the SDK accepts a mode change.
 A fresh stopped SDK status is still required. An unambiguous SDK result takes
 priority. After a selector, expired or conflicting evidence leaves the zero
 pair unresolved until fresh evidence arrives or the SDK reconnects.
+
+For an accepted ONE R mode change that still returns two zeroes without
+matching display feedback, the adapter also attempts one bounded read of each
+mode field separately. Both calls must succeed, return an unambiguous active
+family and complete within the fresh stopped-status window. If separate reads
+resolve the ambiguity, subsequent status polls use those reads until they
+fail or the connection ends. Ambiguous, partial or late replies never authorize
+Video; the adapter does not repeat the mode write or press the shutter. The
+mode-write success list and individual response values are logged. This is a
+hypothesis to test on physical hardware, not a confirmed ONE R firmware fix.
+
+Research checked 2026-12-26: the vendor still lists iOS SDK 1.11.3
+(2026-10-13); [SDK issue #86](https://github.com/Insta360Develop/iOS-SDK/issues/86)
+remains open without a vendor resolution. The [ONE R firmware page](https://www.insta360.com/download/insta360-oner)
+lists 2.0.8 (2022-12-08), adding GPS Action Remote support. Collect the
+tester’s firmware, fitted lens, and whether the physical screen changes.
+The [insta360ctl protocol](https://github.com/xaionaro-go/insta360ctl/blob/main/doc/protocol.md)
+describes the GPS Remote mode-cycle button already represented in our legacy
+protocol, and the [Garmin ONE R remote](https://github.com/arsfabula/Insta360-Remote-CIQ)
+reports testing with the 360 module. Neither demonstrates reliable explicit
+Photo/Video confirmation on the affected firmware using the iOS SDK.
+A separately opted-in remote route with qualified camera identity, mode and
+recording-state feedback could be investigated if the readback probe fails;
+do not switch routes or replay commands after an ambiguous SDK result.
 
 This uses unsolicited status only when the remote service is already active.
 The ONE R never sends a remote shutter toggle or starts a second connection.

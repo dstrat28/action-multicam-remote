@@ -83,6 +83,7 @@ final class Insta360SDKSession {
         return mode
     }
     var isBusy: Bool { pending != nil }
+    var hasAcceptedPendingMode: Bool { pendingMode != nil && pending?.acceptedAt != nil }
 
     func invalidateMode() { currentMode = nil }
 

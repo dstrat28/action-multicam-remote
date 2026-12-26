@@ -65,6 +65,7 @@ public protocol INSCameraBasicCommands: AnyObject {
 public final class SDKTestCommands: INSCameraBasicCommands {
     public var status = INSCameraCaptureStatus()
     public var options = INSCameraOptions()
+    public var separateModeReadOptions: INSCameraOptions?
     public var holdOptions = false
     public var holdStatus = false
     public var heldStatus: ((Error?, INSCameraCaptureStatus?) -> Void)?
@@ -123,7 +124,11 @@ public final class SDKTestCommands: INSCameraBasicCommands {
         if holdOptions || (holdTelemetry && types.contains(NSNumber(value: INSCameraOptionsType.batteryStatus.rawValue))) {
             heldOptions.append((types, completion))
         }
-        else { completion(optionsError, options, successTypesOverride ?? (includeSuccessTypes ? types : nil)) }
+        else {
+            let singleMode = types.count == 1 && (types.contains(40) || types.contains(41))
+            let value = singleMode ? (separateModeReadOptions ?? options) : options
+            completion(optionsError, value, successTypesOverride ?? (includeSuccessTypes ? types : nil))
+        }
     }
     public func releaseOptions() {
         let held = heldOptions; heldOptions = []
