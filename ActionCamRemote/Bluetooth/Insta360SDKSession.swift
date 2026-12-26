@@ -48,16 +48,18 @@ struct Insta360OneRModeFeedback {
 
     mutating func invalidateMode() { observation = nil }
 
-    mutating func didReadSeparateMode(_ mode: CaptureMode) {
-        // A definitive SDK result supersedes older display packets. Once the
-        // camera has returned two zeroes in Video, they cannot prove Photo.
+    mutating func resolveSeparateMode(photoSubMode: UInt32, videoSubMode: UInt32) -> CaptureMode? {
+        guard (photoSubMode == 100) != (videoSubMode == 100) else { return nil }
+        // The active family supersedes older display packets even when its
+        // submode (e.g. HDR Photo) has no supported shutter action.
         invalidateMode()
-        if mode == .video || mode == .cameraVideo { requiresDisplayEvidence = true }
+        if photoSubMode != 0 { requiresDisplayEvidence = true }
+        return Insta360SDKSession.mode(photoSubMode: photoSubMode, videoSubMode: videoSubMode)
     }
 
     func modeForZeroPair(at now: TimeInterval) -> CaptureMode? {
-        // Preserve standalone Photo until a selector or separate Video
-        // readback establishes that the zero pair needs corroboration.
+        // Preserve standalone Photo until a selector or individual reads
+        // show that the zero pair cannot establish normal Photo.
         guard requiresDisplayEvidence else { return .photo }
         guard identityConfirmed, displayMatches, let observation,
               (0...Insta360SDKSession.statusLifetime).contains(now - observation.time) else { return nil }
@@ -89,7 +91,15 @@ final class Insta360SDKSession {
         return mode
     }
     var isBusy: Bool { pending != nil }
-    var hasAcceptedPendingMode: Bool { pendingMode != nil && pending?.acceptedAt != nil }
+
+    func needsOneRModeProbe(state: CameraRecordingState, mode: CaptureMode?) -> Bool {
+        guard let pending, pending.acceptedAt != nil else { return false }
+        switch pending.result.command {
+        case .setMode(let target): return mode != target
+        case .startRecording: return state == .recording && !Self.isVideoMode(mode)
+        default: return false
+        }
+    }
 
     func invalidateMode() { currentMode = nil }
 

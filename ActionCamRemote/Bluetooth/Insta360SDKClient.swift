@@ -60,7 +60,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
     private var lastModeReadback: String?
     private var oneRFeedback = Insta360OneRModeFeedback()
     private var usesOneRZeroPair = false
-    private var oneRProbedModeCommandID: UUID?
+    private var oneRProbedCommandID: UUID?
     private var oneRPrefersSeparateReads = false
     private var lastOneRSeparateReadback: String?
     private let session: Insta360SDKSession
@@ -178,7 +178,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         lastModeReadback = nil
         oneRFeedback = Insta360OneRModeFeedback()
         usesOneRZeroPair = false
-        oneRProbedModeCommandID = nil
+        oneRProbedCommandID = nil
         oneRPrefersSeparateReads = false
         lastOneRSeparateReadback = nil
         session.end()
@@ -358,10 +358,9 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                             self.nextModeErrorLogAt = self.now + 30
                         }
                         if self.cameraModel == .insta360OneR, photoSubMode == 0, videoSubMode == 0,
-                           self.session.hasAcceptedPendingMode, let commandID,
-                           self.oneRProbedModeCommandID != commandID,
-                           captureMode != self.session.pendingMode {
-                            self.oneRProbedModeCommandID = commandID
+                           let commandID, self.oneRProbedCommandID != commandID,
+                           self.session.needsOneRModeProbe(state: recordingState, mode: captureMode) {
+                            self.oneRProbedCommandID = commandID
                             self.readOneRModeSeparately(token: token, observationToken: observationToken,
                                 observedAt: observedAt, afterZeroPair: true, completion: finishMode)
                             return
@@ -407,7 +406,6 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         let finish: (CaptureMode?) -> Void = { [weak self] mode in
             guard let self else { return }
             self.oneRPrefersSeparateReads = mode != nil
-            if let mode { self.oneRFeedback.didReadSeparateMode(mode) }
             // Only a probe following a fresh combined zero pair can use its display feedback.
             let fallback = mode == nil && afterZeroPair ? self.oneRFeedback.modeForZeroPair(at: self.now) : nil
             self.usesOneRZeroPair = fallback != nil
@@ -438,8 +436,8 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                         let photo = error == nil && (successTypes?.contains(photoType) ?? true) ? options?.photoSubMode : nil
                         let photoFields = successTypes?.map(\.stringValue).joined(separator: ",") ?? "nil"
                         self.logOneRSeparateReadback(videoReadback + "; photoSubMode=\(photo.map(String.init) ?? "unavailable"), successTypes=[\(photoFields)], error=\(error?.localizedDescription ?? "none")")
-                        guard let photo, (photo == 100) != (video == 100) else { finish(nil); return }
-                        finish(Insta360SDKSession.mode(photoSubMode: photo, videoSubMode: video))
+                        guard let photo else { finish(nil); return }
+                        finish(self.oneRFeedback.resolveSeparateMode(photoSubMode: photo, videoSubMode: video))
                     }
                 }
             }

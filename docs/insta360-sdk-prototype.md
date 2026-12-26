@@ -252,8 +252,8 @@ included a normal video selector with `5.7K 2:1|30`, a photo selector with
 ONE R reads both fields in the [vendor example's order](https://github.com/Insta360Develop/Insta360-Developer_Docs/blob/main/docs/en/sdk/x-ace-go/ios/api.md#retrieve-the-current-capture-mode)
 with its ten-second request timeout. Diagnostics log changed raw values and
 the SDK success list. A standalone ONE R starts with the SDK's Photo priority
-for `(0, 0)`. Once a selector arrives or individual reads establish Video,
-two zeroes need fresh display evidence for the rest of that connection.
+for `(0, 0)`. Once a selector arrives or individual reads rule out normal
+Photo, two zeroes need fresh display evidence for the rest of that connection.
 This also applies when switching back to Photo after an individual read fails.
 The SDK client's Bluetooth UUID and the six-character identifier must
 both match. A normal selector (`01 60` or `01 70`) needs a
@@ -264,13 +264,17 @@ A fresh stopped SDK status is still required. An unambiguous SDK result takes
 priority. After a selector, expired or conflicting evidence leaves the zero
 pair unresolved until fresh evidence arrives or the SDK reconnects.
 
-For an accepted ONE R mode change that still returns two zeroes without
-matching display feedback, the adapter also attempts one bounded read of each
-mode field separately. Both calls must succeed, return an unambiguous active
-family and complete within the fresh stopped-status window. If separate reads
-resolve the ambiguity, they supersede earlier display packets. Subsequent
-polls use individual reads until they fail or the connection ends. A poll
-that expires or is superseded by a command leaves the read preference intact.
+When a combined read returns two zeroes, the adapter can read each field
+separately once per accepted mode change or Start. For a mode change, it
+tries this extra pair if the display does not confirm the requested mode.
+For Start, it only tries the pair if fresh status shows recording but Video
+remains unconfirmed.
+
+Both reads must succeed within the five-second status window and identify
+one active family. This clears earlier display evidence even for unsupported
+submodes such as HDR Photo, which leave the shutter unavailable. After a
+supported result, polls use individual reads until a read fails or the camera
+disconnects. An expired or superseded poll leaves the read preference intact.
 Ambiguous, partial or late replies alone cannot authorize Video. The adapter
 never repeats the mode write or presses the shutter during confirmation.
 Diagnostics include the mode-write success list and individual responses.
@@ -310,7 +314,9 @@ our handwritten SDK double: initialization/shutdown, independent cameras,
 commands, pre-command replies, late connection/delegate callbacks, status
 polling during UI tracking, X6 storage selection, and disconnect cleanup.
 ONE R cases include Start during a poll, older Video display packets followed
-by a Photo readback, and a failed individual read while switching to Photo.
+by normal or HDR Photo, and failed individual reads during Start or a Photo
+switch. The Start tests check that a second ambiguous result leaves Stop
+available without another probe or shutter command.
 The double provides no evidence that vendor internals or camera firmware behave
 identically. Native device builds verify the supplied headers and linker inputs.
 

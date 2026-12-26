@@ -162,7 +162,40 @@ enum Insta360SDKAdapterRegression {
         client.disconnectManagedConnection()
     }
 
-    private static func checkOneRDisplaySupersededByPhoto() {
+    private static func checkOneRStartAfterFailedRead(recover: Bool) {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        commands.holdOptions = true
+        let start = client.send(.startRecording)
+        commands.status.state = .normalCapture
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        // Lose the first individual read after Start. The next combined
+        // response still reports two zeroes while the camera is recording.
+        let count = commands.optionRequests.count
+        commands.optionsError = NSError(domain: "SDKTest", code: 206)
+        commands.holdOptions = false
+        commands.releaseOptions()
+        commands.optionsError = nil
+        if !recover { separate.photoSubMode = 0 }
+        waitUntil { commands.optionRequests.dropFirst(count).contains([40]) }
+        if recover {
+            waitUntil { events.results.contains { $0.id == start.id && $0.status == .sent } }
+            precondition(events.updates.last?.currentMode == .video)
+        } else {
+            waitUntil { commands.optionRequests.dropFirst(count).filter { $0 == [41, 40] }.count >= 2 }
+            precondition(!events.results.contains { $0.id == start.id } && events.updates.last?.currentMode == nil)
+        }
+        let reads = commands.optionRequests.dropFirst(count)
+        precondition(reads.contains([41, 40]) && reads.filter { $0 == [41] }.count == 1
+            && reads.filter { $0 == [40] }.count == 1, "At most one recovery pair per Start")
+        precondition(events.updates.last?.recordingState == .recording)
+        let stop = client.send(.stopRecording)
+        commands.status.state = .notCapture
+        waitUntil { events.results.contains { $0.id == stop.id && $0.status == .sent } }
+        precondition(commands.modeChanges == 1 && commands.starts == 1 && commands.stops == 1 && commands.photos == 0)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRDisplaySupersededByPhoto(submode: UInt32) {
         let (client, events, commands, separate) = makeOneRInVideo()
         commands.holdOptions = true
         waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
@@ -170,17 +203,20 @@ enum Insta360SDKAdapterRegression {
         client.observeOneRStatus(video)
         client.observeOneRStatus(display)
         separate.videoSubMode = 100
-        separate.photoSubMode = 0
+        separate.photoSubMode = submode
         commands.holdOptions = false
         commands.releaseOptions()
-        waitUntil { events.updates.last?.currentMode == .photo }
-        separate.videoSubMode = 0
+        if submode == 0 {
+            waitUntil { events.updates.last?.currentMode == .photo }
+            separate.videoSubMode = 0
+        }
         waitUntil { events.updates.last?.currentMode == nil }
         // The next combined zero pair arrives while the older display is still fresh.
         let count = events.logs.count
         waitUntil { events.logs.dropFirst(count).contains { $0.contains("SDK mode readback:") } }
-        precondition(events.updates.last?.currentMode == nil && client.send(.startRecording).status == .skipped)
-        precondition(commands.starts == 0)
+        precondition(client.send(.startRecording).status == .skipped, "Older Video feedback cannot override Photo")
+        precondition(client.send(.capturePhoto).status == .skipped && events.updates.last?.currentMode == nil)
+        precondition(commands.starts == 0 && commands.photos == 0)
         client.disconnectManagedConnection()
     }
 
@@ -531,7 +567,10 @@ enum Insta360SDKAdapterRegression {
         checkOneRModeConfirmation()
         checkOneRSeparateModeReads()
         checkOneRStartDuringPoll()
-        checkOneRDisplaySupersededByPhoto()
+        checkOneRStartAfterFailedRead(recover: true)
+        checkOneRStartAfterFailedRead(recover: false)
+        checkOneRDisplaySupersededByPhoto(submode: 0)
+        checkOneRDisplaySupersededByPhoto(submode: 1) // HDR Photo
         checkOneRPhotoAfterFailedRead()
         print("Insta360 SDK adapter regressions passed: initialization, per-camera routing, ONE R mode feedback, X3 capture, stale replies/delegates, capture supersession, status polling and cleanup (SDK double).")
     }

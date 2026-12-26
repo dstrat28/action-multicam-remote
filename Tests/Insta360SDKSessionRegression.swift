@@ -18,7 +18,10 @@ enum Insta360SDKSessionRegression {
 
         let mode = first.send(.setMode(.video), at: 1)
         precondition(mode.status == .queued)
+        precondition(!first.needsOneRModeProbe(state: .stopped, mode: nil))
         first.accepted(mode.id, error: nil, at: 1)
+        precondition(first.needsOneRModeProbe(state: .stopped, mode: .photo))
+        precondition(!first.needsOneRModeProbe(state: .stopped, mode: .video))
         precondition(results.isEmpty) // SDK acceptance does not confirm a mode change.
         first.observe(state: .stopped, mode: .video, at: 1, queryCommandID: nil, queryToken: first.observationToken)
         precondition(first.currentMode == .photo && results.isEmpty) // Pre-command reply ignored.
@@ -27,10 +30,14 @@ enum Insta360SDKSessionRegression {
 
         let start = first.send(.startRecording, at: 3)
         precondition(start.status == .queued)
+        precondition(!first.needsOneRModeProbe(state: .recording, mode: nil))
         precondition(first.send(.startRecording, at: 3).status == .skipped)
         first.observe(state: .recording, mode: .video, at: 3, queryCommandID: start.id, queryToken: first.observationToken)
         precondition(results.count == 1) // No confirmation until SDK accepts the command.
         first.accepted(start.id, error: nil, at: 3)
+        precondition(first.needsOneRModeProbe(state: .recording, mode: nil))
+        precondition(!first.needsOneRModeProbe(state: .stopped, mode: nil))
+        precondition(!first.needsOneRModeProbe(state: .recording, mode: .cameraVideo))
         first.observe(state: .recording, mode: nil, at: 3.5, queryCommandID: start.id, queryToken: first.observationToken)
         precondition(first.pendingID == start.id, "An incomplete mode response cannot confirm video Start")
         first.observe(state: .recording, mode: .video, at: 2.5, queryCommandID: start.id, queryToken: first.observationToken)
@@ -49,6 +56,7 @@ enum Insta360SDKSessionRegression {
         precondition(first.send(.stopRecording, at: 10).status == .skipped)
         precondition(first.pendingID == stop.id, "A duplicate Stop must preserve the first request's confirmation")
         first.accepted(stop.id, error: nil, at: 10)
+        precondition(!first.needsOneRModeProbe(state: .recording, mode: nil))
         first.observe(state: .unknown, mode: .video, at: 11, queryCommandID: stop.id, queryToken: first.observationToken)
         precondition(first.pendingID == stop.id)
         first.observe(state: .stopped, mode: .video, at: 12, queryCommandID: stop.id, queryToken: first.observationToken)
@@ -320,7 +328,12 @@ enum Insta360SDKSessionRegression {
         let videoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
         let photoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 18, 0, 8, 0x5e, 0]) + Data("18MP 6K2:1|OFF".utf8)
         precondition(feedback.modeForZeroPair(at: 0) == .photo)
-        feedback.didReadSeparateMode(.cameraVideo)
+        var standalone = feedback
+        precondition(standalone.resolveSeparateMode(photoSubMode: 0, videoSubMode: 100) == .photo)
+        precondition(standalone.modeForZeroPair(at: 0) == .photo)
+        precondition(standalone.resolveSeparateMode(photoSubMode: 1, videoSubMode: 100) == nil)
+        precondition(standalone.modeForZeroPair(at: 0) == nil, "HDR Photo cannot authorize the normal Photo shutter")
+        precondition(feedback.resolveSeparateMode(photoSubMode: 100, videoSubMode: 1) == .cameraVideo)
         precondition(feedback.modeForZeroPair(at: 0) == nil)
         feedback.receive(video, cameraName: name, at: 0)
         feedback.receive(videoDisplay, cameraName: name, at: 0.1)
@@ -328,7 +341,7 @@ enum Insta360SDKSessionRegression {
         feedback.receive(serial, cameraName: name, at: 1)
         precondition(feedback.modeForZeroPair(at: 1) == .video)
         var switched = feedback
-        switched.didReadSeparateMode(.photo)
+        precondition(switched.resolveSeparateMode(photoSubMode: 0, videoSubMode: 100) == .photo)
         precondition(switched.modeForZeroPair(at: 2) == nil)
         precondition(feedback.modeForZeroPair(at: 5.01) == nil)
         feedback.receive(header + Data([1, 0x70]), cameraName: name, at: 6)
