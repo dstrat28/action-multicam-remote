@@ -251,9 +251,10 @@ included a normal video selector with `5.7K 2:1|30`, a photo selector with
 
 ONE R reads both fields in the [vendor example's order](https://github.com/Insta360Develop/Insta360-Developer_Docs/blob/main/docs/en/sdk/x-ace-go/ios/api.md#retrieve-the-current-capture-mode)
 with its ten-second request timeout. Diagnostics log changed raw values and
-the SDK success list. A standalone ONE R that sends no mode selectors
-retains the SDK's Photo priority for `(0, 0)`. Once a selector arrives in
-that connection, a successful `(0, 0)` pair needs fresh display evidence.
+the SDK success list. A standalone ONE R starts with the SDK's Photo priority
+for `(0, 0)`. Once a selector arrives or individual reads establish Video,
+two zeroes need fresh display evidence for the rest of that connection.
+This also applies when switching back to Photo after an individual read fails.
 The SDK client's Bluetooth UUID and the six-character identifier must
 both match. A normal selector (`01 60` or `01 70`) needs a
 matching subsequent settings line within five seconds. The two-byte mode
@@ -267,11 +268,13 @@ For an accepted ONE R mode change that still returns two zeroes without
 matching display feedback, the adapter also attempts one bounded read of each
 mode field separately. Both calls must succeed, return an unambiguous active
 family and complete within the fresh stopped-status window. If separate reads
-resolve the ambiguity, subsequent status polls use those reads until they
-fail or the connection ends. Ambiguous, partial or late replies never authorize
-Video; the adapter does not repeat the mode write or press the shutter. The
-mode-write success list and individual response values are logged. This is a
-hypothesis to test on physical hardware, not a confirmed ONE R firmware fix.
+resolve the ambiguity, they supersede earlier display packets. Subsequent
+polls use individual reads until they fail or the connection ends. A poll
+that expires or is superseded by a command leaves the read preference intact.
+Ambiguous, partial or late replies alone cannot authorize Video. The adapter
+never repeats the mode write or presses the shutter during confirmation.
+Diagnostics include the mode-write success list and individual responses.
+This approach still needs testing on a physical ONE R.
 
 Research checked 2026-12-26: the vendor still lists iOS SDK 1.11.3
 (2026-10-13); [SDK issue #86](https://github.com/Insta360Develop/iOS-SDK/issues/86)
@@ -306,6 +309,8 @@ remembered X5 route in SDK-free builds. SDK failures retain SDK routing on recon
 our handwritten SDK double: initialization/shutdown, independent cameras,
 commands, pre-command replies, late connection/delegate callbacks, status
 polling during UI tracking, X6 storage selection, and disconnect cleanup.
+ONE R cases include Start during a poll, older Video display packets followed
+by a Photo readback, and a failed individual read while switching to Photo.
 The double provides no evidence that vendor internals or camera firmware behave
 identically. Native device builds verify the supplied headers and linker inputs.
 

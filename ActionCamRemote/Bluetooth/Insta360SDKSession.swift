@@ -5,7 +5,7 @@ import Foundation
 /// and 18MP display messages qualify. Never interpret battery or preview data.
 struct Insta360OneRModeFeedback {
     private var identityConfirmed = false
-    private var hasReceivedSelector = false
+    private var requiresDisplayEvidence = false
     private var observation: (mode: CaptureMode, time: TimeInterval)?
     private var displayMatches = false
 
@@ -17,7 +17,7 @@ struct Insta360OneRModeFeedback {
             return
         }
         if data.count == 11, data.starts(with: [0xFE, 0xEF, 0xFE, 0x02, 0x00, 0x05, 0x00, 0x28, 0x17]) {
-            hasReceivedSelector = true
+            requiresDisplayEvidence = true
             displayMatches = false
             switch Array(data.suffix(2)) {
             case [0x01, 0x60]: observation = (.video, now)
@@ -48,11 +48,17 @@ struct Insta360OneRModeFeedback {
 
     mutating func invalidateMode() { observation = nil }
 
+    mutating func didReadSeparateMode(_ mode: CaptureMode) {
+        // A definitive SDK result supersedes older display packets. Once the
+        // camera has returned two zeroes in Video, they cannot prove Photo.
+        invalidateMode()
+        if mode == .video || mode == .cameraVideo { requiresDisplayEvidence = true }
+    }
+
     func modeForZeroPair(at now: TimeInterval) -> CaptureMode? {
-        // A standalone ONE R may never send remote display packets. Preserve
-        // SDK Photo priority until a selector arrives. Once seen, stale or
-        // conflicting display data must leave the shutter unavailable.
-        guard hasReceivedSelector else { return .photo }
+        // Preserve standalone Photo until a selector or separate Video
+        // readback establishes that the zero pair needs corroboration.
+        guard requiresDisplayEvidence else { return .photo }
         guard identityConfirmed, displayMatches, let observation,
               (0...Insta360SDKSession.statusLifetime).contains(now - observation.time) else { return nil }
         return observation.mode

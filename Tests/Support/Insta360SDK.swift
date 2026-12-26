@@ -123,17 +123,19 @@ public final class SDKTestCommands: INSCameraBasicCommands {
         optionRequests.append(types)
         if holdOptions || (holdTelemetry && types.contains(NSNumber(value: INSCameraOptionsType.batteryStatus.rawValue))) {
             heldOptions.append((types, completion))
+            return
         }
-        else {
-            let singleMode = types.count == 1 && (types.contains(40) || types.contains(41))
-            let value = singleMode ? (separateModeReadOptions ?? options) : options
-            completion(optionsError, value, successTypesOverride ?? (includeSuccessTypes ? types : nil))
-        }
+        respondToOptions(types, completion)
+    }
+    private func respondToOptions(_ types: [NSNumber], _ completion: (Error?, INSCameraOptions?, [NSNumber]?) -> Void) {
+        let singleMode = types == [40] || types == [41]
+        let value = singleMode ? (separateModeReadOptions ?? options) : options
+        completion(optionsError, value, successTypesOverride ?? (includeSuccessTypes ? types : nil))
     }
     public func releaseOptions() {
         let held = heldOptions; heldOptions = []
         for (types, completion) in held {
-            completion(optionsError, options, successTypesOverride ?? (includeSuccessTypes ? types : nil))
+            respondToOptions(types, completion)
         }
     }
 }
