@@ -331,6 +331,12 @@ enum Insta360SDKSessionRegression {
         var standalone = feedback
         precondition(standalone.resolveSeparateMode(photoSubMode: 0, videoSubMode: 100) == .photo)
         precondition(standalone.modeForZeroPair(at: 0) == .photo)
+        var inactive = standalone
+        precondition(inactive.resolveSeparateMode(photoSubMode: 100, videoSubMode: 100) == nil)
+        precondition(inactive.modeForZeroPair(at: 0) == nil, "Both inactive rules out standalone Photo")
+        var advanced = standalone
+        advanced.discardEvidenceIncompatible(with: .cameraVideo)
+        precondition(advanced.modeForZeroPair(at: 0) == nil, "Advanced Video rules out standalone Photo")
         precondition(standalone.resolveSeparateMode(photoSubMode: 1, videoSubMode: 100) == nil)
         precondition(standalone.modeForZeroPair(at: 0) == nil, "HDR Photo cannot authorize the normal Photo shutter")
         precondition(feedback.resolveSeparateMode(photoSubMode: 100, videoSubMode: 1) == .cameraVideo)
@@ -349,6 +355,14 @@ enum Insta360SDKSessionRegression {
         precondition(feedback.modeForZeroPair(at: 6) == nil)
         feedback.receive(photoDisplay, cameraName: name, at: 6)
         precondition(feedback.modeForZeroPair(at: 6) == .photo)
+        feedback.discardEvidenceIncompatible(with: .photo)
+        precondition(feedback.resolveSeparateMode(photoSubMode: 0, videoSubMode: 0) == nil)
+        precondition(feedback.modeForZeroPair(at: 6) == .photo, "A zero pair can still use matching display evidence")
+        for (photo, video): (UInt32, UInt32) in [(100, 100), (1, 0), (0, 7)] {
+            var conflict = feedback
+            precondition(conflict.resolveSeparateMode(photoSubMode: photo, videoSubMode: video) == nil)
+            precondition(conflict.modeForZeroPair(at: 6) == nil, "Conflicting fields must retire older display evidence")
+        }
         feedback.receive(header + Data([3, 0x60]), cameraName: name, at: 7)
         precondition(feedback.modeForZeroPair(at: 7) == nil)
         feedback.receive(video, cameraName: name, at: 8)

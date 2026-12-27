@@ -48,13 +48,21 @@ struct Insta360OneRModeFeedback {
 
     mutating func invalidateMode() { observation = nil }
 
+    mutating func discardEvidenceIncompatible(with possibleMode: CaptureMode?) {
+        if observation?.mode != possibleMode { invalidateMode() }
+        if possibleMode != .photo { requiresDisplayEvidence = true }
+    }
+
     mutating func resolveSeparateMode(photoSubMode: UInt32, videoSubMode: UInt32) -> CaptureMode? {
-        guard (photoSubMode == 100) != (videoSubMode == 100) else { return nil }
-        // The active family supersedes older display packets even when its
-        // submode (e.g. HDR Photo) has no supported shutter action.
+        // Only a second zero pair is compatible with the earlier display evidence.
+        guard photoSubMode != 0 || videoSubMode != 0 else { return nil }
         invalidateMode()
-        if photoSubMode != 0 { requiresDisplayEvidence = true }
-        return Insta360SDKSession.mode(photoSubMode: photoSubMode, videoSubMode: videoSubMode)
+        let oneActiveFamily = (photoSubMode == 100) != (videoSubMode == 100)
+        let mode = oneActiveFamily
+            ? Insta360SDKSession.mode(photoSubMode: photoSubMode, videoSubMode: videoSubMode)
+            : nil
+        if mode != .photo { requiresDisplayEvidence = true }
+        return mode
     }
 
     func modeForZeroPair(at now: TimeInterval) -> CaptureMode? {
@@ -117,12 +125,14 @@ final class Insta360SDKSession {
             // to Video when the Photo family is active.
             return photoSubMode == 0 ? .photo : nil
         }
+        return videoMode(subMode: videoSubMode)
+    }
+
+    static func videoMode(subMode: UInt32) -> CaptureMode? {
         // SDK v1.11.3 defines video submodes 0...15 (Normal through PTZ).
         // Values between that range and the inactive sentinel remain unknown.
-        if videoSubMode <= 15 {
-            return videoSubMode == 0 ? .video : .cameraVideo
-        }
-        return nil
+        guard subMode <= 15 else { return nil }
+        return subMode == 0 ? .video : .cameraVideo
     }
 
     private static func isVideoMode(_ mode: CaptureMode?) -> Bool {

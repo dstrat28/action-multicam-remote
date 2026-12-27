@@ -427,6 +427,16 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                     finish(nil)
                     return
                 }
+                // Zero is ambiguous on ONE R. A nonzero reply can rule out
+                // the previous mode, but cannot enable a shutter on its own.
+                if video != 0 {
+                    let possibleMode = video == 100 ? .photo : Insta360SDKSession.videoMode(subMode: video)
+                    self.oneRFeedback.discardEvidenceIncompatible(with: possibleMode)
+                    if let current = self.session.currentMode, current != possibleMode {
+                        self.session.invalidateMode()
+                        self.publish()
+                    }
+                }
                 let photoRequest = INSCameraRequestOptions()
                 photoRequest.timeout = 2
                 commands.getOptionsWithTypes([photoType], requestOptions: photoRequest) { [weak self] error, options, successTypes in

@@ -33,6 +33,8 @@ enum Insta360SDKAdapterRegression {
 
     private static let video = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x60])
     private static let display = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
+    private static let photoSelector = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x70])
+    private static let photoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 18, 0, 8, 0x5e, 0]) + Data("18MP 6K2:1|OFF".utf8)
     private static let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
 
     private static func checkOneRModeConfirmation() {
@@ -217,6 +219,63 @@ enum Insta360SDKAdapterRegression {
         precondition(client.send(.startRecording).status == .skipped, "Older Video feedback cannot override Photo")
         precondition(client.send(.capturePhoto).status == .skipped && events.updates.last?.currentMode == nil)
         precondition(commands.starts == 0 && commands.photos == 0)
+        client.disconnectManagedConnection()
+    }
+
+    private static func waitForNextOneRStatus(_ client: Insta360SDKClient, _ commands: SDKTestCommands, _ events: Events) {
+        // Mark the next status so we know the combined zero pair has been processed.
+        client.setRecordingElapsedVisible(true)
+        commands.status.captureTime += 1
+        waitUntil { events.updates.last?.telemetry?.recordingElapsedSeconds == UInt32(commands.status.captureTime) }
+    }
+
+    private static func checkOneRContradictoryVideoRead(fromPhoto: Bool) {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        let selector = fromPhoto ? photoSelector : video
+        let settings = fromPhoto ? photoDisplay : display
+        if fromPhoto {
+            separate.videoSubMode = 100
+            separate.photoSubMode = 0
+            waitUntil { events.updates.last?.currentMode == .photo }
+        }
+        commands.holdOptions = true
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        client.observeOneRStatus(serial)
+        client.observeOneRStatus(selector)
+        client.observeOneRStatus(settings)
+        separate.videoSubMode = fromPhoto ? 7 : 100 // Advanced Video or inactive Video.
+        commands.releaseOptions() // Return Video and keep Photo in flight.
+        waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+        precondition(events.updates.last?.currentMode == nil)
+        precondition(client.send(.startRecording).status == .skipped && client.send(.capturePhoto).status == .skipped)
+
+        commands.optionsError = NSError(domain: "SDKTest", code: 206)
+        commands.holdOptions = false
+        commands.releaseOptions()
+        commands.optionsError = nil
+        waitForNextOneRStatus(client, commands, events)
+        precondition(client.send(.startRecording).status == .skipped && client.send(.capturePhoto).status == .skipped)
+        precondition(commands.starts == 0 && commands.photos == 0 && events.updates.last?.currentMode == nil)
+
+        client.observeOneRStatus(selector)
+        client.observeOneRStatus(settings)
+        waitUntil { events.updates.last?.currentMode == (fromPhoto ? .photo : .video) }
+        precondition(client.send(fromPhoto ? .capturePhoto : .startRecording).status == .queued)
+        precondition(fromPhoto ? commands.photos == 1 : commands.starts == 1)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRBothModesInactive() {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        client.observeOneRStatus(serial)
+        client.observeOneRStatus(photoSelector)
+        client.observeOneRStatus(photoDisplay)
+        separate.videoSubMode = 100
+        separate.photoSubMode = 100
+        waitUntil { events.updates.last?.currentMode == nil }
+        waitForNextOneRStatus(client, commands, events)
+        precondition(client.send(.capturePhoto).status == .skipped, "Two inactive families must retire older Photo feedback")
+        precondition(events.updates.last?.currentMode == nil && commands.photos == 0 && commands.starts == 0)
         client.disconnectManagedConnection()
     }
 
@@ -571,6 +630,9 @@ enum Insta360SDKAdapterRegression {
         checkOneRStartAfterFailedRead(recover: false)
         checkOneRDisplaySupersededByPhoto(submode: 0)
         checkOneRDisplaySupersededByPhoto(submode: 1) // HDR Photo
+        checkOneRContradictoryVideoRead(fromPhoto: false)
+        checkOneRContradictoryVideoRead(fromPhoto: true)
+        checkOneRBothModesInactive()
         checkOneRPhotoAfterFailedRead()
         print("Insta360 SDK adapter regressions passed: initialization, per-camera routing, ONE R mode feedback, X3 capture, stale replies/delegates, capture supersession, status polling and cleanup (SDK double).")
     }

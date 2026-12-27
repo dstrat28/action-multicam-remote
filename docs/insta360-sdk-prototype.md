@@ -270,11 +270,17 @@ tries this extra pair if the display does not confirm the requested mode.
 For Start, it only tries the pair if fresh status shows recording but Video
 remains unconfirmed.
 
-Both reads must succeed within the five-second status window and identify
-one active family. This clears earlier display evidence even for unsupported
-submodes such as HDR Photo, which leave the shutter unavailable. After a
-supported result, polls use individual reads until a read fails or the camera
-disconnects. An expired or superseded poll leaves the read preference intact.
+The first reply can immediately disable a conflicting shutter and clear
+its older display evidence, even if the Photo reply never arrives. Inactive
+Video rules out Start. An advanced Video submode rules out normal Photo.
+To confirm a mode, both reads must succeed within the five-second status
+window and identify one active family. Only two zeroes preserve earlier
+display evidence. Conflicting values, two inactive families and unsupported
+submodes such as HDR Photo leave the shutter unavailable.
+
+After a supported result, polls use individual reads until a read fails or
+the camera disconnects. An expired or superseded poll leaves the read
+preference intact.
 Ambiguous, partial or late replies alone cannot authorize Video. The adapter
 never repeats the mode write or presses the shutter during confirmation.
 Diagnostics include the mode-write success list and individual responses.
