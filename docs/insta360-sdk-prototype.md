@@ -216,7 +216,9 @@ automatic routing does not remove those legacy implementations.
   `sendHeartbeats` API documented for socket use is not called. Battery/storage refresh
   every 30 seconds and expire after 75; only successful fields are applied.
 - Start, Photo, and mode changes require stopped status no older than five seconds.
-  Start requires a confirmed active video family; Photo requires normal Photo.
+  Start normally requires a confirmed active video family and Photo requires
+  normal Photo. A [standalone ONE R](#one-r-mode-confirmation) that returns
+  only zeroes can use the user's explicit choice of shutter action.
   Photo, an unresolved `(0, 0)` pair, undefined, inactive, and incomplete mode
   reads cannot authorize video Start, and Start never changes those modes
   automatically. Explicit Stop remains available with unknown status. Stop can
@@ -251,10 +253,23 @@ included a normal video selector with `5.7K 2:1|30`, a photo selector with
 
 ONE R reads both fields in the [vendor example's order](https://github.com/Insta360Develop/Insta360-Developer_Docs/blob/main/docs/en/sdk/x-ace-go/ios/api.md#retrieve-the-current-capture-mode)
 with its ten-second request timeout. Diagnostics log changed raw values and
-the SDK success list. A standalone ONE R starts with the SDK's Photo priority
-for `(0, 0)`. Once a selector arrives or individual reads rule out normal
-Photo, two zeroes need fresh display evidence for the rest of that connection.
-This also applies when switching back to Photo after an individual read fails.
+the SDK success list. In build 149 a standalone ONE R set to Video returned
+`(0, 0)` on connection and after four successful Video writes. Individual
+reads also returned zero. With no display evidence, Multicam shows
+`Choose Mode` and disables both shutters until the user chooses a mode.
+
+On a connection with only zero pairs, an explicit Video or Photo selection
+can choose the corresponding SDK shutter action. The write must list the
+requested field as successful. A fresh stopped status and successful combined
+and individual reads must follow, with all requested fields listed and all
+values zero. This selects an action in Multicam. It cannot establish which
+mode the camera screen is showing. Choosing a mode never triggers capture.
+Record still needs active capture status to confirm Start. A shutter tap
+during a poll waits for that poll. Reconnecting clears the choice.
+
+A selector or a complete SDK mode reading other than two zeroes retires
+this option for the rest of the connection. Subsequent zero pairs then need
+fresh display evidence, including after an individual read fails.
 The SDK client's Bluetooth UUID and the six-character identifier must
 both match. A normal selector (`01 60` or `01 70`) needs a
 matching subsequent settings line within five seconds. The two-byte mode
@@ -310,8 +325,7 @@ This approach still needs testing on a physical ONE R.
 Research checked 2026-12-26: the vendor still lists iOS SDK 1.11.3
 (2026-10-13); [SDK issue #86](https://github.com/Insta360Develop/iOS-SDK/issues/86)
 remains open without a vendor resolution. The [ONE R firmware page](https://www.insta360.com/download/insta360-oner)
-lists 2.0.8 (2022-12-08), adding GPS Action Remote support. Collect the
-tester’s firmware, fitted lens, and whether the physical screen changes.
+lists 2.0.8 (2022-12-08), adding GPS Action Remote support.
 The [insta360ctl protocol](https://github.com/xaionaro-go/insta360ctl/blob/main/doc/protocol.md)
 describes the GPS Remote mode-cycle button already represented in our legacy
 protocol, and the [Garmin ONE R remote](https://github.com/arsfabula/Insta360-Remote-CIQ)
@@ -340,7 +354,8 @@ remembered X5 route in SDK-free builds. SDK failures retain SDK routing on recon
 our handwritten SDK double: initialization/shutdown, independent cameras,
 commands, pre-command replies, late connection/delegate callbacks, status
 polling during UI tracking, X6 storage selection, and disconnect cleanup.
-ONE R cases include rapid camera-side switches in both directions, repeated
+ONE R cases include standalone selection with build 149 replies, missing
+write acknowledgments, rapid camera-side switches in both directions, repeated
 display reports, Start during a poll, older Video display packets followed by
 normal or HDR Photo, and failed individual reads during Start or a Photo switch.
 The Start tests check that a second ambiguous result leaves Stop available

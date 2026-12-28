@@ -86,6 +86,7 @@ enum CameraStoreRecordingWorkRegression {
         store.disconnect(store.cameras[0])
         await waitUntil("Disconnect must permit discovery again") { store.isScanning }
         await checkPreservedSDKModes(store)
+        await checkStandaloneOneR()
         await checkMixedInsta360Connections()
         await checkDelayedRemoteStart()
         await checkInsta360DiscoveryRecovery(name: "X3 ABC123", model: .insta360X3, shortenedName: "X3")
@@ -159,6 +160,34 @@ enum CameraStoreRecordingWorkRegression {
         await waitUntil("A duplicate connection report must preserve the current Start") { !manager.updates.isEmpty }
         precondition(manager.updates.map(\.data) == [Insta360RemoteProtocol.shutterCommand])
         precondition(manager.updates[0].centrals?.first === exact)
+        store.disconnect(store.cameras[0])
+    }
+
+    private static func checkStandaloneOneR() async {
+        let store = CameraStore(demoMode: true)
+        store.isDemoMode = false
+        let one = DiscoveredCamera(id: UUID(), name: "ONE R ABC123", brand: .insta360, model: .insta360OneR,
+            rssi: -40, capabilities: [.record, .mode, .status], connectionState: .discovered,
+            recordingState: .unknown, isPaired: true, isSelected: true, lastSeen: Date())
+        store.cameras = [one]
+        store.connect(one)
+        let commands = INSBluetoothManager.instances.last!.commands
+        commands.options.photoSubMode = 0
+        commands.options.videoSubMode = 0
+        commands.appliesModeChanges = false
+        commands.includeSuccessTypes = true
+        await waitUntil("Standalone ONE R must connect") { store.cameras[0].recordingState == .stopped }
+        let connected = store.cameras[0]
+        precondition(connected.canSwitchCaptureMode && connected.currentMode == nil && connected.primaryRecordCommand == nil)
+        precondition(!connected.isReadyForMulticamStart && !connected.isReadyForPhotoCapture)
+        store.switchMode(.video, for: connected)
+        await waitUntil("Explicit Video selection should enable Record") { store.cameras[0].primaryRecordCommand == .startRecording }
+        precondition(store.cameraDiagnosticDetail(for: store.cameras[0])?.contains("selected in Multicam") == true)
+        commands.options.videoSubMode = 100
+        await waitUntil("A camera-side Photo change must override the selection") { store.cameras[0].primaryRecordCommand == .capturePhoto }
+        commands.options.videoSubMode = 0
+        await waitUntil("The old selection must stay cleared") { store.cameras[0].currentMode == nil }
+        precondition(commands.modeChanges == 1 && commands.starts == 0 && commands.photos == 0)
         store.disconnect(store.cameras[0])
     }
 
