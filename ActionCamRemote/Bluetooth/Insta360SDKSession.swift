@@ -5,7 +5,8 @@ import Foundation
 /// and 18MP display messages qualify. Never interpret battery or preview data.
 struct Insta360OneRModeFeedback {
     private var identityConfirmed = false
-    private var requiresDisplayEvidence = false
+    private var allowsLocalSelection = true
+    private(set) var selectedMode: CaptureMode?
     private var observation: (mode: CaptureMode, time: TimeInterval)?
     private var displayMatches = false
 
@@ -17,7 +18,8 @@ struct Insta360OneRModeFeedback {
             return
         }
         if data.count == 11, data.starts(with: [0xFE, 0xEF, 0xFE, 0x02, 0x00, 0x05, 0x00, 0x28, 0x17]) {
-            requiresDisplayEvidence = true
+            allowsLocalSelection = false
+            selectedMode = nil
             displayMatches = false
             switch Array(data.suffix(2)) {
             case [0x01, 0x60]: observation = (.video, now)
@@ -46,29 +48,35 @@ struct Insta360OneRModeFeedback {
         }
     }
 
-    mutating func invalidateMode() { observation = nil }
-
-    mutating func discardEvidenceIncompatible(with possibleMode: CaptureMode?) {
-        if observation?.mode != possibleMode { invalidateMode() }
-        if possibleMode != .photo { requiresDisplayEvidence = true }
+    mutating func invalidateMode(reportedMode: Bool = false) {
+        if reportedMode { allowsLocalSelection = false }
+        observation = nil
+        selectedMode = nil
     }
 
-    mutating func resolveSeparateMode(photoSubMode: UInt32, videoSubMode: UInt32) -> CaptureMode? {
-        // Only a second zero pair is compatible with the earlier display evidence.
-        guard photoSubMode != 0 || videoSubMode != 0 else { return nil }
-        invalidateMode()
+    mutating func discardEvidenceIncompatible(with possibleMode: CaptureMode?) {
+        if observation?.mode != possibleMode { observation = nil }
+        selectedMode = nil
+        allowsLocalSelection = false
+    }
+
+    mutating func resolveSeparateMode(photoSubMode: UInt32, videoSubMode: UInt32,
+                                      selection: CaptureMode? = nil) -> CaptureMode? {
+        // Some standalone ONE R sessions report only zeroes, even after
+        // a successful write. Keep the user's choice separate from readback.
+        guard photoSubMode != 0 || videoSubMode != 0 else {
+            if allowsLocalSelection { selectedMode = selection }
+            return nil
+        }
+        invalidateMode(reportedMode: true)
         let oneActiveFamily = (photoSubMode == 100) != (videoSubMode == 100)
-        let mode = oneActiveFamily
+        return oneActiveFamily
             ? Insta360SDKSession.mode(photoSubMode: photoSubMode, videoSubMode: videoSubMode)
             : nil
-        if mode != .photo { requiresDisplayEvidence = true }
-        return mode
     }
 
     func modeForZeroPair(at now: TimeInterval) -> CaptureMode? {
-        // Preserve standalone Photo until a selector or individual reads
-        // show that the zero pair cannot establish normal Photo.
-        return requiresDisplayEvidence ? confirmedDisplayMode(at: now) : .photo
+        confirmedDisplayMode(at: now) ?? selectedMode
     }
 
     func confirmedDisplayMode(at now: TimeInterval) -> CaptureMode? {
@@ -106,6 +114,8 @@ final class Insta360SDKSession {
         return mode
     }
     var isBusy: Bool { pending != nil }
+    var waitingForShutter: Bool { pending?.afterModeRead != nil }
+    var statusCommandID: UUID? { waitingForShutter ? nil : pendingID }
 
     func needsOneRModeProbe(state: CameraRecordingState, mode: CaptureMode?) -> Bool {
         guard let pending, pending.acceptedAt != nil else { return false }
@@ -180,7 +190,7 @@ final class Insta360SDKSession {
             switch command {
             case .startRecording:
                 reason = fresh && recordingState == .stopped && Self.isVideoMode(currentMode)
-                    ? nil : "SDK Start requires a fresh stopped status in a camera-selected video mode."
+                    ? nil : "SDK Start requires a fresh stopped status and a video mode."
             case .capturePhoto:
                 reason = fresh && recordingState == .stopped && currentMode == .photo
                     ? nil : "SDK Photo requires a fresh stopped status in normal Photo mode."
@@ -233,9 +243,8 @@ final class Insta360SDKSession {
 
     @discardableResult
     func observe(state: CameraRecordingState, mode: CaptureMode?, at now: TimeInterval,
-                 queryCommandID: UUID?, queryToken: UUID) -> Bool {
-        guard queryToken == observationToken,
-              queryCommandID == (pending?.afterModeRead == nil ? pendingID : nil) else { return false }
+                 queryCommandID: UUID?, queryToken: UUID, isLocalSelection: Bool = false) -> Bool {
+        guard queryToken == observationToken, queryCommandID == statusCommandID else { return false }
         // These active states identify video capture. Conflicting Photo mode
         // must not turn the UI's Stop control into a disabled Capture button.
         let mode = state == .recording && mode == .photo ? nil : mode
@@ -260,7 +269,12 @@ final class Insta360SDKSession {
         switch pending.result.command {
         case .startRecording: confirmed = state == .recording && Self.isVideoMode(mode)
         case .stopRecording: confirmed = state == .stopped
-        case .setMode(let target): confirmed = mode == target && state == .stopped
+        case .setMode(let target):
+            confirmed = mode == target && state == .stopped
+            if confirmed && isLocalSelection {
+                finish(.sent, "\(target.rawValue) selected in Multicam. Camera mode unavailable.")
+                return true
+            }
         default: confirmed = false
         }
         if confirmed { finish(.sent, "SDK camera status confirmed \(pending.result.command.label).") }

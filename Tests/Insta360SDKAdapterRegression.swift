@@ -46,9 +46,9 @@ enum Insta360SDKAdapterRegression {
         commands.options.videoSubMode = 0
         waitUntil { events.connections.last == .connected }
         precondition(commands.modeReadTimeout == 10 && commands.optionRequests.first == [41, 40])
-        precondition(events.updates.last?.currentMode == .photo && client.send(.startRecording).status == .skipped)
+        precondition(events.updates.last?.currentMode == nil && client.send(.startRecording).status == .skipped)
         client.observeOneRStatus(video)
-        precondition(client.send(.capturePhoto).status == .skipped, "A selector immediately invalidates the previous Photo shutter")
+        precondition(client.send(.capturePhoto).status == .skipped, "A selector alone cannot enable a shutter")
         waitUntil { events.updates.last?.currentMode == nil }
         client.observeOneRStatus(display)
         client.observeOneRStatus(serial)
@@ -102,7 +102,7 @@ enum Insta360SDKAdapterRegression {
         client.didConnect()
         let standalone = INSBluetoothManager.instances.last!.commands
         standalone.options.photoSubMode = 0
-        standalone.options.videoSubMode = 0
+        standalone.options.videoSubMode = 100
         waitUntil { events.connections.filter { $0 == .connected }.count == 3 }
         precondition(events.updates.last?.currentMode == .photo)
         let photo = client.send(.capturePhoto)
@@ -135,6 +135,124 @@ enum Insta360SDKAdapterRegression {
         precondition(commands.modeChanges == 1 && commands.starts == 0)
         precondition(commands.optionRequests.contains([41]) && commands.optionRequests.contains([40]))
         return (client, events, commands, separate)
+    }
+
+    private static func checkOneRStandaloneSelection() {
+        // Build 149: [41, 40], [41] and [40] all succeed but always return zero.
+        let (client, events, commands, separate) = makeOneRWithZeroPair()
+        separate.photoSubMode = 0
+        precondition(events.updates.last?.currentMode == nil && client.send(.capturePhoto).status == .skipped)
+        let video = client.send(.setMode(.video))
+        waitUntil { events.results.contains { $0.id == video.id && $0.status == .sent && $0.message.contains("selected in Multicam") } }
+        precondition(events.updates.last?.currentMode == .video && events.updates.last?.pendingSDKMode == nil)
+        precondition(commands.modeChanges == 1 && commands.starts == 0 && commands.photos == 0)
+        precondition(commands.optionRequests.suffix(2) == [[41], [40]])
+        waitForNextOneRStatus(client, commands, events)
+        precondition(client.send(.capturePhoto).status == .skipped)
+        let start = client.send(.startRecording)
+        precondition(start.status == .queued && commands.starts == 0)
+        waitUntil { commands.starts == 1 }
+        precondition(commands.optionRequests.suffix(3) == [[41, 40], [41], [40]])
+        waitForNextOneRStatus(client, commands, events)
+        precondition(!events.results.contains { $0.id == start.id }, "Stopped status cannot confirm Start")
+        commands.status.state = .normalCapture
+        waitUntil { events.results.contains { $0.id == start.id && $0.status == .sent } }
+        let stop = client.send(.stopRecording)
+        commands.status.state = .notCapture
+        waitUntil { events.results.contains { $0.id == stop.id && $0.status == .sent } }
+        precondition(commands.starts == 1 && commands.stops == 1 && commands.photos == 0)
+
+        let photo = client.send(.setMode(.photo))
+        waitUntil { events.results.contains { $0.id == photo.id && $0.status == .sent } }
+        precondition(events.updates.last?.currentMode == .photo && client.send(.startRecording).status == .skipped)
+        precondition(commands.photos == 0 && commands.modeChanges == 2)
+        let capture = client.send(.capturePhoto)
+        waitUntil { events.results.contains { $0.id == capture.id && $0.status == .sent } }
+        precondition(commands.photos == 1 && commands.starts == 1)
+        // A manual clip contradicts the local Photo choice, even with two zeroes.
+        commands.status.state = .normalCapture
+        waitUntil { events.updates.last?.recordingState == .recording }
+        commands.status.state = .notCapture
+        waitUntil { events.updates.last?.recordingState == .stopped }
+        precondition(events.updates.last?.currentMode == nil && client.send(.capturePhoto).status == .skipped)
+        let reselect = client.send(.setMode(.photo))
+        waitUntil { events.results.contains { $0.id == reselect.id && $0.status == .sent } }
+        client.didConnect()
+        let replacement = INSBluetoothManager.instances.last!.commands
+        replacement.options.photoSubMode = 0
+        replacement.options.videoSubMode = 0
+        replacement.includeSuccessTypes = true
+        waitUntil { events.connections.filter { $0 == .connected }.count == 2 }
+        precondition(events.updates.last?.currentMode == nil && client.send(.capturePhoto).status == .skipped)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRLocalShutter() {
+        for fromPhoto in [false, true] {
+            let (client, events, commands, separate) = makeOneRWithZeroPair()
+            separate.photoSubMode = 0
+            let select = client.send(.setMode(fromPhoto ? .photo : .video))
+            waitUntil { events.results.contains { $0.id == select.id && $0.status == .sent } }
+            if fromPhoto {
+                commands.holdStatus = true
+                waitUntil { commands.heldStatus != nil }
+            }
+            // The combined reply stays at zero. Only individual reads show the switch.
+            separate.photoSubMode = fromPhoto ? 100 : 0
+            separate.videoSubMode = fromPhoto ? 0 : 100
+            let tap = client.send(fromPhoto ? .capturePhoto : .startRecording)
+            commands.holdStatus = false
+            commands.heldStatus?(nil, commands.status)
+            waitUntil { events.results.contains { $0.id == tap.id && $0.status == .failed } }
+            precondition(events.updates.last?.currentMode == (fromPhoto ? .video : .photo))
+            precondition(commands.starts == 0 && commands.photos == 0)
+            client.disconnectManagedConnection()
+        }
+    }
+
+    private static func checkOneRSecondClip() {
+        let (client, events, commands, separate) = makeOneRWithZeroPair()
+        separate.photoSubMode = 0
+        for clip in 1...2 {
+            let select = client.send(.setMode(.video))
+            waitUntil { events.results.contains { $0.id == select.id && $0.status == .sent } }
+            let start = client.send(.startRecording)
+            waitUntil { commands.starts == clip }
+            commands.options.photoSubMode = 100 // Only active capture reports Video.
+            commands.status.state = .normalCapture
+            waitUntil { events.results.contains { $0.id == start.id && $0.status == .sent } }
+            let stop = client.send(.stopRecording)
+            commands.options.photoSubMode = 0
+            commands.status.state = .notCapture
+            waitUntil { events.results.contains { $0.id == stop.id && $0.status == .sent } }
+            precondition(commands.stops == clip && commands.modeChanges == clip && commands.photos == 0)
+        }
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRIncompleteSelection() {
+        for missingWriteAck in [true, false] {
+            let (client, events, commands, separate) = makeOneRWithZeroPair()
+            separate.photoSubMode = 0
+            commands.includeSuccessTypes = !missingWriteAck
+            commands.holdOptions = true
+            let request = client.send(.setMode(.video))
+            waitUntil { commands.heldOptions.contains { $0.0 == [41, 40] } }
+            commands.includeSuccessTypes = true
+            commands.releaseOptions()
+            waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+            commands.releaseOptions()
+            waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+            if !missingWriteAck { commands.optionsError = NSError(domain: "SDKTest", code: 206) }
+            commands.holdOptions = false
+            commands.releaseOptions()
+            commands.optionsError = nil
+            waitForNextOneRStatus(client, commands, events)
+            precondition(!events.results.contains { $0.id == request.id })
+            precondition(events.updates.last?.currentMode == nil && client.send(.startRecording).status == .skipped)
+            precondition(commands.modeChanges == 1 && commands.starts == 0 && commands.photos == 0)
+            client.disconnectManagedConnection()
+        }
     }
 
     private static func checkOneRSeparateModeReads() {
@@ -337,8 +455,9 @@ enum Insta360SDKAdapterRegression {
         }
         waitUntil { events.updates.last?.currentMode == nil }
         // The next combined zero pair arrives while the older display is still fresh.
-        let count = events.logs.count
-        waitUntil { events.logs.dropFirst(count).contains { $0.contains("SDK mode readback:") } }
+        let count = commands.optionRequests.count
+        waitForNextOneRStatus(client, commands, events)
+        precondition(commands.optionRequests.dropFirst(count).contains([41, 40]))
         precondition(client.send(.startRecording).status == .skipped, "Older Video feedback cannot override Photo")
         precondition(client.send(.capturePhoto).status == .skipped && events.updates.last?.currentMode == nil)
         precondition(commands.starts == 0 && commands.photos == 0)
@@ -871,6 +990,10 @@ enum Insta360SDKAdapterRegression {
         optional.disconnectManagedConnection()
 
         checkOneRModeConfirmation()
+        checkOneRStandaloneSelection()
+        checkOneRLocalShutter()
+        checkOneRSecondClip()
+        checkOneRIncompleteSelection()
         checkOneRSeparateModeReads()
         checkOneRStartDuringPoll()
         checkOneRPendingCaptureStatus()

@@ -327,10 +327,17 @@ enum Insta360SDKSessionRegression {
         let video = header + Data([1, 0x60])
         let videoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
         let photoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 18, 0, 8, 0x5e, 0]) + Data("18MP 6K2:1|OFF".utf8)
-        precondition(feedback.modeForZeroPair(at: 0) == .photo)
+        precondition(feedback.modeForZeroPair(at: 0) == nil)
+        var selected = feedback
+        precondition(selected.resolveSeparateMode(photoSubMode: 0, videoSubMode: 0, selection: .video) == nil)
+        precondition(selected.modeForZeroPair(at: 0) == .video)
+        selected.receive(header + Data([1, 0x70]), cameraName: name, at: 1)
+        precondition(selected.modeForZeroPair(at: 1) == nil, "A selector must revoke an app-only choice")
+        precondition(selected.resolveSeparateMode(photoSubMode: 0, videoSubMode: 0, selection: .video) == nil)
+        precondition(selected.modeForZeroPair(at: 1) == nil, "A selector requires fresh camera confirmation")
         var standalone = feedback
         precondition(standalone.resolveSeparateMode(photoSubMode: 0, videoSubMode: 100) == .photo)
-        precondition(standalone.modeForZeroPair(at: 0) == .photo)
+        precondition(standalone.modeForZeroPair(at: 0) == nil)
         var inactive = standalone
         precondition(inactive.resolveSeparateMode(photoSubMode: 100, videoSubMode: 100) == nil)
         precondition(inactive.modeForZeroPair(at: 0) == nil, "Both inactive rules out standalone Photo")

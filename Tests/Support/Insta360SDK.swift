@@ -100,7 +100,7 @@ public final class SDKTestCommands: INSCameraBasicCommands {
     }
     public func setOptions(_ options: INSCameraOptions, forTypes: [NSNumber], completion: @escaping (Error?, [NSNumber]?) -> Void) {
         modeChanges += 1
-        if !appliesModeChanges { completion(nil, nil); return }
+        if !appliesModeChanges { completion(nil, includeSuccessTypes ? forTypes : nil); return }
         if forTypes.contains(NSNumber(value: INSCameraOptionsType.photoSubMode.rawValue)) {
             self.options.photoSubMode = options.photoSubMode; self.options.videoSubMode = 100
         } else {

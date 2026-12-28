@@ -181,14 +181,17 @@ checks do not establish radio behavior or compatibility with every firmware.
 
 ## Insta360 SDK
 
-SDK Start needs stopped status no older than five seconds in a confirmed active
-video family. Start preserves the camera-selected video submode; normal Video
+SDK Start needs stopped status no older than five seconds and normally a
+confirmed active video family. Start preserves the camera-selected video submode; normal Video
 or Photo is written only when explicitly selected in the mode menu. Other active
 video submodes are displayed as `Camera Video` without guessing a vendor name.
 Only defined SDK video submodes (0 through 15) qualify. Photo, undefined,
 inactive, and incomplete mode reports block video Start. Mode readback normally
 follows the vendor's Photo-first priority. Both SDK fields must succeed.
-For the ONE R exception see [mode confirmation](insta360-sdk-prototype.md#one-r-mode-confirmation).
+When a [standalone ONE R](insta360-sdk-prototype.md#one-r-mode-confirmation)
+consistently returns two zeroes, Multicam asks the user to choose Video or
+Photo for that connection. A separate shutter tap rechecks the camera
+before capture. A mode visible only during a clip leaves the next selection available.
 While an SDK mode change is pending the shutter cannot initiate a capture.
 Mode replies that arrive more than five seconds after the capture status
 are discarded. The next poll requests fresh status without resending the command.
