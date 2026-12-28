@@ -258,17 +258,22 @@ the SDK success list. In build 149 a standalone ONE R set to Video returned
 reads also returned zero. With no display evidence, Multicam shows
 `Choose Mode` and disables both shutters until the user chooses a mode.
 
-On a connection with only zero pairs, an explicit Video or Photo selection
+On a connection with only zero pairs while stopped, an explicit Video or Photo selection
 can choose the corresponding SDK shutter action. The write must list the
 requested field as successful. A fresh stopped status and successful combined
 and individual reads must follow, with all requested fields listed and all
 values zero. This selects an action in Multicam. It cannot establish which
 mode the camera screen is showing. Choosing a mode never triggers capture.
-Record still needs active capture status to confirm Start. A shutter tap
-during a poll waits for that poll. Reconnecting clears the choice.
+Before using that choice, each shutter tap checks the stopped status and
+rechecks the individual fields if the combined reply is still two zeroes.
+It uses the current poll or starts one immediately. A conflicting mode or
+failed check cancels the tap. Active video clears any local Photo choice.
+Record still needs active capture status to confirm Start. Reconnecting
+clears the choice.
 
-A selector or a complete SDK mode reading other than two zeroes retires
-this option for the rest of the connection. Subsequent zero pairs then need
+A selector or a complete nonzero mode reading while stopped retires
+this option for the rest of the connection. A mode visible only during a
+clip leaves the next idle selection available. After retirement, zero pairs need
 fresh display evidence, including after an individual read fails.
 The SDK client's Bluetooth UUID and the six-character identifier must
 both match. A normal selector (`01 60` or `01 70`) needs a

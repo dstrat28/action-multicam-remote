@@ -215,12 +215,14 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         expireOneRModeIfNeeded()
         // A physical mode switch may precede its display update. Keep a
         // shutter tap tied to this read, never a later poll or connection.
-        if statusQuery?.oneRReadToken == session.observationToken,
+        if statusQuery?.oneRReadToken == session.observationToken || oneRFeedback.selectedMode != nil,
            command == .startRecording || command == .capturePhoto {
-            return session.send(command, at: now) { [weak self] result in
+            let result = session.send(command, at: now) { [weak self] result in
                 guard let self, let commands = self.commands else { return }
                 self.dispatch(result, using: commands)
             }
+            if result.status == .queued, statusQuery == nil { readStatus() }
+            return result
         }
         let result = session.send(command, at: now)
         if result.status == .queued { dispatch(result, using: commands) }
@@ -332,7 +334,10 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
             oneRRecoveryAt = nil
         }
         let token = generation
-        let commandID = session.pendingID
+        let commandID = session.statusCommandID
+        // Only the first poll following the mode write can use its acknowledgment.
+        let acknowledgedMode = commandID == oneRAcknowledgedModeID ? session.pendingMode : nil
+        oneRAcknowledgedModeID = nil
         let observationToken = session.observationToken
         // Cover the whole ONE R poll, including the capture-status request
         // that precedes the individual mode reads.
@@ -392,7 +397,8 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                             captureMode = Insta360SDKSession.mode(
                                 photoSubMode: photoSubMode, videoSubMode: videoSubMode)
                             if captureMode != nil { self.oneRRecoveryAt = nil }
-                            self.oneRFeedback.invalidateMode(reportedMode: photoSubMode != nil && videoSubMode != nil)
+                            self.oneRFeedback.invalidateMode(reportedMode: recordingState == .stopped
+                                && photoSubMode != nil && videoSubMode != nil)
                             self.usesOneRZeroPair = false
                         }
                         if self.session.pendingMode != nil || self.cameraModel == .insta360OneR {
@@ -411,6 +417,16 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                             self.log("SDK capture mode is unknown (\(values)): \(error?.localizedDescription ?? "unsupported or incomplete mode response").")
                             self.nextModeErrorLogAt = self.now + 30
                         }
+                        // A local choice may have been superseded on the camera.
+                        // Recheck both fields before releasing this tap, even between polls.
+                        if self.session.waitingForShutter, recordingState == .stopped,
+                           let selection = self.oneRFeedback.selectedMode {
+                            self.statusQuery?.oneRMode = selection
+                            self.oneRFeedback.invalidateMode()
+                            self.readOneRModeSeparately(token: token, observationToken: observationToken,
+                                observedAt: observedAt, afterZeroPair: true, selection: selection, completion: finishMode)
+                            return
+                        }
                         if self.cameraModel == .insta360OneR, photoSubMode == 0, videoSubMode == 0,
                            let commandID, self.oneRProbedCommandID != commandID,
                            self.session.needsOneRModeProbe(state: recordingState, mode: captureMode) {
@@ -418,10 +434,11 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                             self.statusQuery?.oneRMode = self.session.pendingMode ?? .video
                             // Only an explicitly acknowledged mode choice on a stopped
                             // ONE R can qualify. A Start probe never supplies a choice.
-                            let selection = bothReported && recordingState == .stopped && commandID == self.oneRAcknowledgedModeID
-                                ? self.session.pendingMode : nil
+                            let selection = bothReported && recordingState == .stopped
+                                && self.now - time <= Insta360SDKSession.statusLifetime ? acknowledgedMode : nil
                             self.readOneRModeSeparately(token: token, observationToken: observationToken,
-                                observedAt: observedAt, afterZeroPair: true, selection: selection, completion: finishMode)
+                                observedAt: observedAt, afterZeroPair: true, selection: selection,
+                                recording: recordingState == .recording, completion: finishMode)
                             return
                         }
                         finishMode(captureMode)
@@ -461,7 +478,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
     // active family qualifies as a verified SDK mode.
     private func readOneRModeSeparately(token: UUID, observationToken: UUID,
                                        observedAt: TimeInterval, afterZeroPair: Bool,
-                                       selection: CaptureMode? = nil,
+                                       selection: CaptureMode? = nil, recording: Bool = false,
                                        completion: @escaping (CaptureMode?) -> Void) {
         guard let commands else { return }
         let finish: (CaptureMode?) -> Void = { [weak self] mode in
@@ -473,7 +490,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
             } else if self.oneRPrefersSeparateReads {
                 self.oneRRecoveryAt = self.now + Insta360SDKSession.statusLifetime
             }
-            self.oneRPrefersSeparateReads = mode != nil
+            self.oneRPrefersSeparateReads = mode != nil && !recording
             // A display or local choice is valid only alongside a fresh combined zero pair.
             let fallback = mode == nil && afterZeroPair ? self.oneRFeedback.modeForZeroPair(at: self.now) : nil
             self.usesOneRZeroPair = fallback != nil
@@ -498,7 +515,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                 }
                 // Zero is ambiguous on ONE R. A nonzero reply can rule out
                 // the previous mode, but cannot enable a shutter on its own.
-                if video != 0 {
+                if video != 0 && !recording {
                     let possibleMode = video == 100 ? .photo : Insta360SDKSession.videoMode(subMode: video)
                     self.oneRFeedback.discardEvidenceIncompatible(with: possibleMode)
                     // A return to the ruled-out display is a new switch, even
@@ -521,6 +538,11 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                         let photoFields = successTypes?.map(\.stringValue).joined(separator: ",") ?? "nil"
                         self.logOneRSeparateReadback(videoReadback + "; photoSubMode=\(photo.map(String.init) ?? "unavailable"), successTypes=[\(photoFields)], error=\(error?.localizedDescription ?? "none")")
                         guard let photo else { finish(nil); return }
+                        if recording {
+                            // Evidence specific to an active clip says nothing about idle mode.
+                            finish(photo == 100 ? Insta360SDKSession.videoMode(subMode: video) : nil)
+                            return
+                        }
                         let bothReported = videoReported && successTypes?.contains(photoType) == true
                         finish(self.oneRFeedback.resolveSeparateMode(photoSubMode: photo, videoSubMode: video,
                             selection: bothReported ? selection : nil))
@@ -546,6 +568,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         let accepted = session.observe(state: state, mode: mode, at: observedAt,
             queryCommandID: commandID, queryToken: observationToken, isLocalSelection: oneRFeedback.selectedMode != nil)
         guard accepted else { publish(); return }
+        if state == .recording, oneRFeedback.selectedMode == .photo { oneRFeedback.invalidateMode() }
         lastStatusAt = observedAt
         telemetry.recordingElapsedSeconds = elapsed
         if !ready {

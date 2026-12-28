@@ -190,7 +190,8 @@ inactive, and incomplete mode reports block video Start. Mode readback normally
 follows the vendor's Photo-first priority. Both SDK fields must succeed.
 When a [standalone ONE R](insta360-sdk-prototype.md#one-r-mode-confirmation)
 consistently returns two zeroes, Multicam asks the user to choose Video or
-Photo for that connection. A separate shutter action is always required.
+Photo for that connection. A separate shutter tap rechecks the camera
+before capture. A mode visible only during a clip leaves the next selection available.
 While an SDK mode change is pending the shutter cannot initiate a capture.
 Mode replies that arrive more than five seconds after the capture status
 are discarded. The next poll requests fresh status without resending the command.

@@ -114,6 +114,8 @@ final class Insta360SDKSession {
         return mode
     }
     var isBusy: Bool { pending != nil }
+    var waitingForShutter: Bool { pending?.afterModeRead != nil }
+    var statusCommandID: UUID? { waitingForShutter ? nil : pendingID }
 
     func needsOneRModeProbe(state: CameraRecordingState, mode: CaptureMode?) -> Bool {
         guard let pending, pending.acceptedAt != nil else { return false }
@@ -242,8 +244,7 @@ final class Insta360SDKSession {
     @discardableResult
     func observe(state: CameraRecordingState, mode: CaptureMode?, at now: TimeInterval,
                  queryCommandID: UUID?, queryToken: UUID, isLocalSelection: Bool = false) -> Bool {
-        guard queryToken == observationToken,
-              queryCommandID == (pending?.afterModeRead == nil ? pendingID : nil) else { return false }
+        guard queryToken == observationToken, queryCommandID == statusCommandID else { return false }
         // These active states identify video capture. Conflicting Photo mode
         // must not turn the UI's Stop control into a disabled Capture button.
         let mode = state == .recording && mode == .photo ? nil : mode
