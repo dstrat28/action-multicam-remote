@@ -68,7 +68,10 @@ struct Insta360OneRModeFeedback {
     func modeForZeroPair(at now: TimeInterval) -> CaptureMode? {
         // Preserve standalone Photo until a selector or individual reads
         // show that the zero pair cannot establish normal Photo.
-        guard requiresDisplayEvidence else { return .photo }
+        return requiresDisplayEvidence ? confirmedDisplayMode(at: now) : .photo
+    }
+
+    func confirmedDisplayMode(at now: TimeInterval) -> CaptureMode? {
         guard identityConfirmed, displayMatches, let observation,
               (0...Insta360SDKSession.statusLifetime).contains(now - observation.time) else { return nil }
         return observation.mode
@@ -109,7 +112,10 @@ final class Insta360SDKSession {
         }
     }
 
-    func invalidateMode() { currentMode = nil }
+    func invalidateMode(discardInFlightRead: Bool = false) {
+        currentMode = nil
+        if discardInFlightRead { observationToken = UUID() }
+    }
 
     init(cameraID: UUID, cameraName: String) {
         self.cameraID = cameraID

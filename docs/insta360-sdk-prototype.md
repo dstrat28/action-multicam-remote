@@ -279,9 +279,13 @@ display evidence. Conflicting values, two inactive families and unsupported
 submodes such as HDR Photo leave the shutter unavailable.
 
 After a supported result, polls use individual reads until a read fails or
-the camera disconnects. An expired or superseded poll leaves the read
-preference intact.
-Ambiguous, partial or late replies alone cannot authorize Video. The adapter
+the camera disconnects. If the camera's verified display changes from Video
+to Photo or back, the adapter immediately disables the old shutter, discards
+any poll already in flight and requests fresh SDK status. A selector alone
+can be a preview and does not override a mode confirmed by individual reads.
+
+An expired or superseded poll leaves the read preference intact. Ambiguous,
+partial or late replies alone cannot authorize Video. The adapter
 never repeats the mode write or presses the shutter during confirmation.
 Diagnostics include the mode-write success list and individual responses.
 This approach still needs testing on a physical ONE R.
@@ -319,9 +323,10 @@ remembered X5 route in SDK-free builds. SDK failures retain SDK routing on recon
 our handwritten SDK double: initialization/shutdown, independent cameras,
 commands, pre-command replies, late connection/delegate callbacks, status
 polling during UI tracking, X6 storage selection, and disconnect cleanup.
-ONE R cases include Start during a poll, older Video display packets followed
-by normal or HDR Photo, and failed individual reads during Start or a Photo
-switch. The Start tests check that a second ambiguous result leaves Stop
+ONE R cases include camera-side mode changes during and between polls, Start
+during a poll, older Video display packets followed by normal or HDR Photo,
+and failed individual reads during Start or a Photo switch. The Start tests
+check that a second ambiguous result leaves Stop
 available without another probe or shutter command.
 The double provides no evidence that vendor internals or camera firmware behave
 identically. Native device builds verify the supplied headers and linker inputs.

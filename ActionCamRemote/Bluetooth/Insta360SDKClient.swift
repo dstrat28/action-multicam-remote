@@ -98,8 +98,19 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
 
     func observeOneRStatus(_ data: Data) {
         guard cameraModel == .insta360OneR, manager != nil else { return }
-        oneRFeedback.receive(data, cameraName: cameraName, at: now)
-        if usesOneRZeroPair { nextStatusAt = 0 }
+        let time = now
+        oneRFeedback.receive(data, cameraName: cameraName, at: time)
+        if usesOneRZeroPair {
+            nextStatusAt = 0
+        } else if oneRPrefersSeparateReads, let current = session.currentMode,
+                  let display = oneRFeedback.confirmedDisplayMode(at: time),
+                  (current == .photo) != (display == .photo) {
+            // The camera changed families. Only a poll begun after this
+            // display update can authorize the next shutter.
+            session.invalidateMode(discardInFlightRead: true)
+            nextStatusAt = 0
+            publish()
+        }
     }
 
     private func expireOneRModeIfNeeded() {

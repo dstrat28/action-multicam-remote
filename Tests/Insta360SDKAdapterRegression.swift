@@ -229,6 +229,42 @@ enum Insta360SDKAdapterRegression {
         waitUntil { events.updates.last?.telemetry?.recordingElapsedSeconds == UInt32(commands.status.captureTime) }
     }
 
+    private static func checkOneRCameraModeChange() {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        commands.holdOptions = true
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        commands.releaseOptions()
+        waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+
+        client.observeOneRStatus(serial)
+        client.observeOneRStatus(photoSelector)
+        precondition(events.updates.last?.currentMode == .video, "A preview alone cannot revoke an SDK-confirmed mode")
+        client.observeOneRStatus(photoDisplay)
+        precondition(events.updates.last?.currentMode == nil)
+        precondition(client.send(.startRecording).status == .skipped && client.send(.capturePhoto).status == .skipped)
+
+        commands.releaseOptions() // Complete the old Video pair after the camera switched to Photo.
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        precondition(events.updates.last?.currentMode == nil && client.send(.startRecording).status == .skipped,
+            "A poll started before the switch cannot restore Start")
+        separate.videoSubMode = 100
+        separate.photoSubMode = 0
+        commands.holdOptions = false
+        commands.releaseOptions()
+        waitUntil { events.updates.last?.currentMode == .photo }
+
+        // The reverse transition happens between polls. Capture must be blocked immediately.
+        client.observeOneRStatus(video)
+        client.observeOneRStatus(display)
+        precondition(events.updates.last?.currentMode == nil)
+        precondition(client.send(.capturePhoto).status == .skipped && client.send(.startRecording).status == .skipped)
+        separate.videoSubMode = 0
+        separate.photoSubMode = 100
+        waitUntil { events.updates.last?.currentMode == .video }
+        precondition(commands.starts == 0 && commands.photos == 0 && commands.modeChanges == 1)
+        client.disconnectManagedConnection()
+    }
+
     private static func checkOneRContradictoryVideoRead(fromPhoto: Bool) {
         let (client, events, commands, separate) = makeOneRInVideo()
         let selector = fromPhoto ? photoSelector : video
@@ -267,12 +303,13 @@ enum Insta360SDKAdapterRegression {
 
     private static func checkOneRBothModesInactive() {
         let (client, events, commands, separate) = makeOneRInVideo()
+        let count = commands.optionRequests.count
         client.observeOneRStatus(serial)
         client.observeOneRStatus(photoSelector)
         client.observeOneRStatus(photoDisplay)
         separate.videoSubMode = 100
         separate.photoSubMode = 100
-        waitUntil { events.updates.last?.currentMode == nil }
+        waitUntil { commands.optionRequests.dropFirst(count).contains([40]) }
         waitForNextOneRStatus(client, commands, events)
         precondition(client.send(.capturePhoto).status == .skipped, "Two inactive families must retire older Photo feedback")
         precondition(events.updates.last?.currentMode == nil && commands.photos == 0 && commands.starts == 0)
@@ -630,6 +667,7 @@ enum Insta360SDKAdapterRegression {
         checkOneRStartAfterFailedRead(recover: false)
         checkOneRDisplaySupersededByPhoto(submode: 0)
         checkOneRDisplaySupersededByPhoto(submode: 1) // HDR Photo
+        checkOneRCameraModeChange()
         checkOneRContradictoryVideoRead(fromPhoto: false)
         checkOneRContradictoryVideoRead(fromPhoto: true)
         checkOneRBothModesInactive()
