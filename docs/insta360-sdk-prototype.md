@@ -290,6 +290,16 @@ first SDK reply has already ruled out that mode.
 A selector alone can be a preview and does not override a mode confirmed
 by individual reads.
 
+If a shutter tap arrives during the individual reads, it waits for that
+same poll to confirm a stopped camera in the requested mode. Stop remains
+immediate. A failed, expired or superseded check cancels the tap. A later
+poll cannot send it. Start still requires a separate recording confirmation
+after the camera accepts the command.
+
+If individual reads previously worked and then fail, combined polling
+resumes. After five seconds, a stopped camera whose mode is still unknown
+can try the individual reads again on a fresh poll. Only reads repeat.
+
 An expired or superseded poll leaves the read preference intact. Ambiguous,
 partial or late replies alone cannot authorize Video. The adapter
 never repeats the mode write or presses the shutter during confirmation.

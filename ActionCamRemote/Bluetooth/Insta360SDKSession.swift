@@ -84,8 +84,12 @@ final class Insta360SDKSession {
 
     private struct Pending {
         var result: CameraCommandResult
-        var deadline: TimeInterval
+        let queuedAt: TimeInterval
         var acceptedAt: TimeInterval?
+        var afterModeRead: ((CameraCommandResult) -> Void)?
+        var deadline: TimeInterval {
+            queuedAt + (afterModeRead == nil ? 25 : Insta360SDKSession.statusLifetime)
+        }
     }
 
     let cameraID: UUID
@@ -114,7 +118,16 @@ final class Insta360SDKSession {
 
     func invalidateMode(discardInFlightRead: Bool = false) {
         currentMode = nil
-        if discardInFlightRead { observationToken = UUID() }
+        if discardInFlightRead {
+            observationToken = UUID()
+            cancelWaitingShutter()
+        }
+    }
+
+    func cancelWaitingShutter() {
+        if pending?.afterModeRead != nil {
+            finish(.failed, "Camera mode could not be verified. No shutter command was sent.")
+        }
     }
 
     init(cameraID: UUID, cameraName: String) {
@@ -153,7 +166,8 @@ final class Insta360SDKSession {
         }
     }
 
-    func send(_ command: CameraCommand, at now: TimeInterval) -> CameraCommandResult {
+    func send(_ command: CameraCommand, at now: TimeInterval,
+              afterModeRead: ((CameraCommandResult) -> Void)? = nil) -> CameraCommandResult {
         tick(at: now)
         if command == .stopRecording, let previous = pending?.result.command, previous != .stopRecording {
             finish(.failed, "\(previous.label) confirmation was superseded by explicit Stop; the command will not be repeated.")
@@ -183,8 +197,10 @@ final class Insta360SDKSession {
             status: reason == nil ? .queued : .skipped,
             message: reason ?? "SDK command queued; waiting for camera confirmation.", timestamp: Date())
         if reason == nil {
-            pending = Pending(result: result, deadline: now + 25)
-            observationToken = UUID()
+            // Only a shutter waiting for an in-flight mode check may use
+            // the current poll. It still needs a new poll after dispatch.
+            pending = Pending(result: result, queuedAt: now, afterModeRead: afterModeRead)
+            if afterModeRead == nil { observationToken = UUID() }
         }
         return result
     }
@@ -219,7 +235,7 @@ final class Insta360SDKSession {
     func observe(state: CameraRecordingState, mode: CaptureMode?, at now: TimeInterval,
                  queryCommandID: UUID?, queryToken: UUID) -> Bool {
         guard queryToken == observationToken,
-              queryCommandID == pendingID else { return false }
+              queryCommandID == (pending?.afterModeRead == nil ? pendingID : nil) else { return false }
         // These active states identify video capture. Conflicting Photo mode
         // must not turn the UI's Stop control into a disabled Capture button.
         let mode = state == .recording && mode == .photo ? nil : mode
@@ -227,6 +243,17 @@ final class Insta360SDKSession {
         currentMode = mode
         statusAt = now
         tick(at: now)
+        if let pending, let dispatch = pending.afterModeRead {
+            let matches = pending.result.command == .startRecording ? Self.isVideoMode(mode) : mode == .photo
+            guard state == .stopped, matches else {
+                cancelWaitingShutter()
+                return true
+            }
+            self.pending?.afterModeRead = nil
+            observationToken = UUID()
+            dispatch(pending.result)
+            return true
+        }
         guard let pending, let acceptedAt = pending.acceptedAt, now >= acceptedAt,
               pending.result.id == queryCommandID else { return true }
         let confirmed: Bool
@@ -247,6 +274,7 @@ final class Insta360SDKSession {
             self.statusAt = nil
         }
         if let pending, now >= pending.deadline {
+            if pending.afterModeRead != nil { cancelWaitingShutter(); return }
             finish(.failed, "SDK command confirmation timed out. Check the camera; the command was not repeated.")
         }
     }
