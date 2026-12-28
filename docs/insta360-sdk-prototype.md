@@ -183,8 +183,9 @@ exclusion or Cloud provisioning.
 
 ## Camera and command scope
 
-The complete official iOS list uses the SDK: X6, X5, X4 Air, X4, X3, X2, ONE X,
+The configured panoramic-camera list uses the SDK: X6, X5, X4 Air, X4, X3, X2, ONE X,
 ONE R, ONE RS, and ONE RS 1-Inch. Ace and GO models retain GPS Remote control.
+The [general SDK support guide](https://onlinemanual.insta360.com/developer/en-us/resource/sdk) includes ONE R, but the [iOS 1.11.3 release listing](https://www.insta360.com/developer/home) omits it. Treat ONE R SDK support as experimental rather than guaranteed.
 Eligibility is not physical-camera validation. Discovery also recognizes the
 ONE X2 alias and ONE RS 1-Inch 360 Edition name.
 In SDK-free builds, SDK-only models remain unavailable and never prepare a
@@ -250,9 +251,10 @@ included a normal video selector with `5.7K 2:1|30`, a photo selector with
 
 ONE R reads both fields in the [vendor example's order](https://github.com/Insta360Develop/Insta360-Developer_Docs/blob/main/docs/en/sdk/x-ace-go/ios/api.md#retrieve-the-current-capture-mode)
 with its ten-second request timeout. Diagnostics log changed raw values and
-the SDK success list. A standalone ONE R that sends no mode selectors
-retains the SDK's Photo priority for `(0, 0)`. Once a selector arrives in
-that connection, a successful `(0, 0)` pair needs fresh display evidence.
+the SDK success list. A standalone ONE R starts with the SDK's Photo priority
+for `(0, 0)`. Once a selector arrives or individual reads rule out normal
+Photo, two zeroes need fresh display evidence for the rest of that connection.
+This also applies when switching back to Photo after an individual read fails.
 The SDK client's Bluetooth UUID and the six-character identifier must
 both match. A normal selector (`01 60` or `01 70`) needs a
 matching subsequent settings line within five seconds. The two-byte mode
@@ -261,6 +263,52 @@ Earlier selector evidence is discarded when the SDK accepts a mode change.
 A fresh stopped SDK status is still required. An unambiguous SDK result takes
 priority. After a selector, expired or conflicting evidence leaves the zero
 pair unresolved until fresh evidence arrives or the SDK reconnects.
+
+When a combined read returns two zeroes, the adapter can read each field
+separately once per accepted mode change or Start. For a mode change, it
+tries this extra pair if the display does not confirm the requested mode.
+For Start, it only tries the pair if fresh status shows recording but Video
+remains unconfirmed. If a verified display update contradicts the requested
+mode during this probe, the adapter discards the pending read and resumes
+normal polling without repeating the write or probe.
+
+The first reply can immediately disable a conflicting shutter and clear
+its older display evidence, even if the Photo reply never arrives. Inactive
+Video rules out Start. An advanced Video submode rules out normal Photo.
+To confirm a mode, both reads must succeed within the five-second status
+window and identify one active family. Only two zeroes preserve earlier
+display evidence. Conflicting values, two inactive families and unsupported
+submodes such as HDR Photo leave the shutter unavailable.
+
+After a supported result, polls use individual reads until a read fails or
+the camera disconnects. If the camera's verified display changes from Video
+to Photo or back, the adapter immediately disables the old shutter, discards
+any poll already in flight and requests fresh SDK status. If the camera
+switches again while the shutter is disabled, the new display mode also
+supersedes that poll. A repeated display lets the poll finish unless the
+first SDK reply has already ruled out that mode.
+A selector alone can be a preview and does not override a mode confirmed
+by individual reads.
+
+An expired or superseded poll leaves the read preference intact. Ambiguous,
+partial or late replies alone cannot authorize Video. The adapter
+never repeats the mode write or presses the shutter during confirmation.
+Diagnostics include the mode-write success list and individual responses.
+This approach still needs testing on a physical ONE R.
+
+Research checked 2026-12-26: the vendor still lists iOS SDK 1.11.3
+(2026-10-13); [SDK issue #86](https://github.com/Insta360Develop/iOS-SDK/issues/86)
+remains open without a vendor resolution. The [ONE R firmware page](https://www.insta360.com/download/insta360-oner)
+lists 2.0.8 (2022-12-08), adding GPS Action Remote support. Collect the
+tester’s firmware, fitted lens, and whether the physical screen changes.
+The [insta360ctl protocol](https://github.com/xaionaro-go/insta360ctl/blob/main/doc/protocol.md)
+describes the GPS Remote mode-cycle button already represented in our legacy
+protocol, and the [Garmin ONE R remote](https://github.com/arsfabula/Insta360-Remote-CIQ)
+reports testing with the 360 module. Neither demonstrates reliable explicit
+Photo/Video confirmation on the affected firmware using the iOS SDK.
+A separately opted-in remote route with qualified camera identity, mode and
+recording-state feedback could be investigated if the readback probe fails;
+do not switch routes or replay commands after an ambiguous SDK result.
 
 This uses unsolicited status only when the remote service is already active.
 The ONE R never sends a remote shutter toggle or starts a second connection.
@@ -281,6 +329,11 @@ remembered X5 route in SDK-free builds. SDK failures retain SDK routing on recon
 our handwritten SDK double: initialization/shutdown, independent cameras,
 commands, pre-command replies, late connection/delegate callbacks, status
 polling during UI tracking, X6 storage selection, and disconnect cleanup.
+ONE R cases include rapid camera-side switches in both directions, repeated
+display reports, Start during a poll, older Video display packets followed by
+normal or HDR Photo, and failed individual reads during Start or a Photo switch.
+The Start tests check that a second ambiguous result leaves Stop available
+without another probe or shutter command.
 The double provides no evidence that vendor internals or camera firmware behave
 identically. Native device builds verify the supplied headers and linker inputs.
 

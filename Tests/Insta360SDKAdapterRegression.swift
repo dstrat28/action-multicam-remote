@@ -16,10 +16,10 @@ enum Insta360SDKAdapterRegression {
         while Date() < end { RunLoop.main.run(until: min(end, Date().addingTimeInterval(0.01))) }
     }
 
-    static func waitUntil(_ condition: () -> Bool) {
+    static func waitUntil(line: UInt = #line, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(3)
         while !condition(), Date() < deadline { spin(0.01) }
-        precondition(condition(), "SDK adapter did not reach the expected state")
+        precondition(condition(), "SDK adapter did not reach the expected state", line: line)
     }
 
     private static func make(_ name: String, model: CameraModel = .insta360X5) -> (Insta360SDKClient, Events) {
@@ -31,6 +31,12 @@ enum Insta360SDKAdapterRegression {
         return (client, events)
     }
 
+    private static let video = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x60])
+    private static let display = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
+    private static let photoSelector = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x70])
+    private static let photoDisplay = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 18, 0, 8, 0x5e, 0]) + Data("18MP 6K2:1|OFF".utf8)
+    private static let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
+
     private static func checkOneRModeConfirmation() {
         let (client, events) = make("ONE R ABC123", model: .insta360OneR)
         client.didConnect()
@@ -41,9 +47,6 @@ enum Insta360SDKAdapterRegression {
         waitUntil { events.connections.last == .connected }
         precondition(commands.modeReadTimeout == 10 && commands.optionRequests.first == [41, 40])
         precondition(events.updates.last?.currentMode == .photo && client.send(.startRecording).status == .skipped)
-        let video = Data([0xfe, 0xef, 0xfe, 2, 0, 5, 0, 0x28, 0x17, 1, 0x60])
-        let display = Data([0xfe, 0xef, 0xfe, 0x10, 0x81, 15, 0, 0x18, 0x5e, 0]) + Data("5.7K 2:1|30".utf8)
-        let serial = Data([0xfe, 0xef, 0xfe, 7, 0, 6]) + Data("ABC123".utf8)
         client.observeOneRStatus(video)
         precondition(client.send(.capturePhoto).status == .skipped, "A selector immediately invalidates the previous Photo shutter")
         waitUntil { events.updates.last?.currentMode == nil }
@@ -105,6 +108,327 @@ enum Insta360SDKAdapterRegression {
         let photo = client.send(.capturePhoto)
         precondition(photo.status == .queued && standalone.photos == 1 && standalone.starts == 0)
         waitUntil { events.results.contains { $0.id == photo.id && $0.status == .sent } }
+        client.disconnectManagedConnection()
+    }
+
+    private static func makeOneRWithZeroPair() -> (Insta360SDKClient, Events, SDKTestCommands, INSCameraOptions) {
+        let (client, events) = make("ONE R ABC123", model: .insta360OneR)
+        client.didConnect()
+        let commands = INSBluetoothManager.instances.last!.commands
+        commands.appliesModeChanges = false
+        commands.includeSuccessTypes = true
+        commands.options.photoSubMode = 0
+        commands.options.videoSubMode = 0
+        let separate = INSCameraOptions()
+        separate.photoSubMode = 100
+        separate.videoSubMode = 0
+        commands.separateModeReadOptions = separate
+        waitUntil { events.connections.last == .connected }
+        precondition(client.send(.startRecording).status == .skipped)
+        return (client, events, commands, separate)
+    }
+
+    private static func makeOneRInVideo() -> (Insta360SDKClient, Events, SDKTestCommands, INSCameraOptions) {
+        let (client, events, commands, separate) = makeOneRWithZeroPair()
+        let setVideo = client.send(.setMode(.video))
+        waitUntil { events.results.contains { $0.id == setVideo.id && $0.status == .sent } }
+        precondition(commands.modeChanges == 1 && commands.starts == 0)
+        precondition(commands.optionRequests.contains([41]) && commands.optionRequests.contains([40]))
+        return (client, events, commands, separate)
+    }
+
+    private static func checkOneRSeparateModeReads() {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        waitUntil { commands.optionRequests.filter { $0 == [40] }.count >= 2 }
+        precondition(events.updates.last?.currentMode == .video, "An independently confirmed mode must survive a later poll")
+        separate.photoSubMode = 0
+        waitUntil { events.updates.last?.currentMode != .video }
+        precondition(client.send(.startRecording).status == .skipped, "A later ambiguous pair cannot authorize Video")
+        let ambiguous = client.send(.setMode(.video))
+        spin(2.1)
+        precondition(!events.results.contains { $0.id == ambiguous.id && $0.status == .sent })
+        precondition(client.send(.startRecording).status == .skipped && commands.modeChanges == 2 && commands.starts == 0)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRStartDuringPoll() {
+        let (client, events, commands, _) = makeOneRInVideo()
+        commands.holdOptions = true
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        let start = client.send(.startRecording)
+        precondition(start.status == .queued)
+        commands.status.state = .normalCapture
+        commands.holdOptions = false
+        commands.releaseOptions()
+        waitUntil { events.results.contains { $0.id == start.id && $0.status == .sent } }
+        precondition(events.updates.last?.recordingState == .recording && events.updates.last?.currentMode == .video)
+        let stop = client.send(.stopRecording)
+        commands.status.state = .notCapture
+        waitUntil { events.results.contains { $0.id == stop.id && $0.status == .sent } }
+        precondition(commands.modeChanges == 1 && commands.starts == 1 && commands.stops == 1)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRStartAfterFailedRead(recover: Bool) {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        commands.holdOptions = true
+        let start = client.send(.startRecording)
+        commands.status.state = .normalCapture
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        // Lose the first individual read after Start. The next combined
+        // response still reports two zeroes while the camera is recording.
+        let count = commands.optionRequests.count
+        commands.optionsError = NSError(domain: "SDKTest", code: 206)
+        commands.holdOptions = false
+        commands.releaseOptions()
+        commands.optionsError = nil
+        if !recover { separate.photoSubMode = 0 }
+        waitUntil { commands.optionRequests.dropFirst(count).contains([40]) }
+        if recover {
+            waitUntil { events.results.contains { $0.id == start.id && $0.status == .sent } }
+            precondition(events.updates.last?.currentMode == .video)
+        } else {
+            waitUntil { commands.optionRequests.dropFirst(count).filter { $0 == [41, 40] }.count >= 2 }
+            precondition(!events.results.contains { $0.id == start.id } && events.updates.last?.currentMode == nil)
+        }
+        let reads = commands.optionRequests.dropFirst(count)
+        precondition(reads.contains([41, 40]) && reads.filter { $0 == [41] }.count == 1
+            && reads.filter { $0 == [40] }.count == 1, "At most one recovery pair per Start")
+        precondition(events.updates.last?.recordingState == .recording)
+        let stop = client.send(.stopRecording)
+        commands.status.state = .notCapture
+        waitUntil { events.results.contains { $0.id == stop.id && $0.status == .sent } }
+        precondition(commands.modeChanges == 1 && commands.starts == 1 && commands.stops == 1 && commands.photos == 0)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRDisplaySupersededByPhoto(submode: UInt32) {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        commands.holdOptions = true
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        client.observeOneRStatus(serial)
+        client.observeOneRStatus(video)
+        client.observeOneRStatus(display)
+        separate.videoSubMode = 100
+        separate.photoSubMode = submode
+        commands.holdOptions = false
+        commands.releaseOptions()
+        if submode == 0 {
+            waitUntil { events.updates.last?.currentMode == .photo }
+            separate.videoSubMode = 0
+        }
+        waitUntil { events.updates.last?.currentMode == nil }
+        // The next combined zero pair arrives while the older display is still fresh.
+        let count = events.logs.count
+        waitUntil { events.logs.dropFirst(count).contains { $0.contains("SDK mode readback:") } }
+        precondition(client.send(.startRecording).status == .skipped, "Older Video feedback cannot override Photo")
+        precondition(client.send(.capturePhoto).status == .skipped && events.updates.last?.currentMode == nil)
+        precondition(commands.starts == 0 && commands.photos == 0)
+        client.disconnectManagedConnection()
+    }
+
+    private static func waitForNextOneRStatus(_ client: Insta360SDKClient, _ commands: SDKTestCommands, _ events: Events) {
+        // Mark the next status so we know the combined zero pair has been processed.
+        client.setRecordingElapsedVisible(true)
+        commands.status.captureTime += 1
+        waitUntil { events.updates.last?.telemetry?.recordingElapsedSeconds == UInt32(commands.status.captureTime) }
+    }
+
+    private static func checkOneRCameraModeChange() {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        commands.holdOptions = true
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        commands.releaseOptions()
+        waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+
+        client.observeOneRStatus(serial)
+        client.observeOneRStatus(photoSelector)
+        precondition(events.updates.last?.currentMode == .video, "A preview alone cannot revoke an SDK-confirmed mode")
+        client.observeOneRStatus(photoDisplay)
+        precondition(events.updates.last?.currentMode == nil)
+        precondition(client.send(.startRecording).status == .skipped && client.send(.capturePhoto).status == .skipped)
+
+        commands.releaseOptions() // Complete the old Video pair after the camera switched to Photo.
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        precondition(events.updates.last?.currentMode == nil && client.send(.startRecording).status == .skipped,
+            "A poll started before the switch cannot restore Start")
+        separate.videoSubMode = 100
+        separate.photoSubMode = 0
+        commands.holdOptions = false
+        commands.releaseOptions()
+        waitUntil { events.updates.last?.currentMode == .photo }
+
+        // The reverse transition happens between polls. Capture must be blocked immediately.
+        client.observeOneRStatus(video)
+        client.observeOneRStatus(display)
+        precondition(events.updates.last?.currentMode == nil)
+        precondition(client.send(.capturePhoto).status == .skipped && client.send(.startRecording).status == .skipped)
+        separate.videoSubMode = 0
+        separate.photoSubMode = 100
+        waitUntil { events.updates.last?.currentMode == .video }
+        precondition(commands.starts == 0 && commands.photos == 0 && commands.modeChanges == 1)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRFirstProbe(reversed: Bool) {
+        let (client, events, commands, _) = makeOneRWithZeroPair()
+        client.observeOneRStatus(serial)
+        commands.holdOptions = true
+        let request = client.send(.setMode(.video))
+        waitUntil { commands.heldOptions.contains { $0.0 == [41, 40] } }
+        client.observeOneRStatus(photoSelector)
+        client.observeOneRStatus(photoDisplay)
+        commands.releaseOptions()
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        commands.releaseOptions()
+        waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+
+        if reversed {
+            client.observeOneRStatus(video)
+            client.observeOneRStatus(display)
+            client.observeOneRStatus(photoSelector)
+            client.observeOneRStatus(photoDisplay)
+            commands.releaseOptions() // The delayed pair still says Video.
+            waitUntil { commands.heldOptions.contains { $0.0.contains(41) } }
+            precondition(!events.results.contains { $0.id == request.id })
+            precondition(client.send(.startRecording).status == .skipped && commands.starts == 0)
+            client.observeOneRStatus(video)
+            client.observeOneRStatus(display)
+        } else {
+            // An unrelated packet must not turn the earlier Photo display into a new switch.
+            client.observeOneRStatus(Data([0xfe, 0xef, 0xfe, 2, 0x81, 5, 0, 0, 0x48, 10, 0x60]))
+        }
+        commands.holdOptions = false
+        commands.releaseOptions()
+        waitUntil { events.results.contains { $0.id == request.id && $0.status == .sent } }
+        precondition(commands.modeChanges == 1 && commands.optionRequests.filter { $0 == [41] }.count == 1)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRRapidModeChanges(fromPhoto: Bool, intermediateDisplay: Bool) {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        func sdkMode(photo: Bool) {
+            separate.videoSubMode = photo ? 100 : 0
+            separate.photoSubMode = photo ? 0 : 100
+        }
+        func showMode(photo: Bool) {
+            client.observeOneRStatus(photo ? photoSelector : video)
+            client.observeOneRStatus(photo ? photoDisplay : display)
+        }
+        let original: CaptureMode = fromPhoto ? .photo : .video
+        sdkMode(photo: fromPhoto)
+        waitUntil { events.updates.last?.currentMode == original }
+        client.observeOneRStatus(serial)
+        commands.holdOptions = true
+        // Without an intermediate display, the poll starts with the original
+        // mode. The first SDK reply is what rules that mode out.
+        showMode(photo: intermediateDisplay ? !fromPhoto : fromPhoto)
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        sdkMode(photo: !fromPhoto)
+        if !intermediateDisplay {
+            client.observeOneRStatus(fromPhoto ? video : photoSelector) // Preview only.
+            if fromPhoto { separate.videoSubMode = 7 } // Advanced Video rules out Photo.
+        }
+        commands.releaseOptions()
+        waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+
+        // Switch back while the second SDK reply is outstanding. Even when
+        // this matches the original display, it must supersede the stale pair.
+        precondition(events.updates.last?.currentMode == nil)
+        let beforeReversal = events.updates.count
+        showMode(photo: fromPhoto)
+        commands.releaseOptions()
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        precondition(events.updates.dropFirst(beforeReversal).allSatisfy { $0.currentMode == nil })
+        precondition(client.send(.capturePhoto).status == .skipped && client.send(.startRecording).status == .skipped)
+        precondition(events.updates.last?.currentMode == nil && commands.photos == 0 && commands.starts == 0)
+
+        // Repeating the same display should let the fresh poll finish.
+        showMode(photo: fromPhoto)
+        sdkMode(photo: fromPhoto)
+        commands.releaseOptions()
+        waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+        showMode(photo: fromPhoto)
+        commands.holdOptions = false
+        commands.releaseOptions()
+        waitUntil { events.updates.last?.currentMode == original }
+        precondition(client.send(fromPhoto ? .capturePhoto : .startRecording).status == .queued)
+        precondition(commands.modeChanges == 1 && (fromPhoto ? commands.photos == 1 : commands.starts == 1))
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRContradictoryVideoRead(fromPhoto: Bool) {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        let selector = fromPhoto ? photoSelector : video
+        let settings = fromPhoto ? photoDisplay : display
+        if fromPhoto {
+            separate.videoSubMode = 100
+            separate.photoSubMode = 0
+            waitUntil { events.updates.last?.currentMode == .photo }
+        }
+        commands.holdOptions = true
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        client.observeOneRStatus(serial)
+        client.observeOneRStatus(selector)
+        client.observeOneRStatus(settings)
+        separate.videoSubMode = fromPhoto ? 7 : 100 // Advanced Video or inactive Video.
+        commands.releaseOptions() // Return Video and keep Photo in flight.
+        waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+        precondition(events.updates.last?.currentMode == nil)
+        precondition(client.send(.startRecording).status == .skipped && client.send(.capturePhoto).status == .skipped)
+
+        commands.optionsError = NSError(domain: "SDKTest", code: 206)
+        commands.holdOptions = false
+        commands.releaseOptions()
+        commands.optionsError = nil
+        waitForNextOneRStatus(client, commands, events)
+        precondition(client.send(.startRecording).status == .skipped && client.send(.capturePhoto).status == .skipped)
+        precondition(commands.starts == 0 && commands.photos == 0 && events.updates.last?.currentMode == nil)
+
+        client.observeOneRStatus(selector)
+        client.observeOneRStatus(settings)
+        waitUntil { events.updates.last?.currentMode == (fromPhoto ? .photo : .video) }
+        precondition(client.send(fromPhoto ? .capturePhoto : .startRecording).status == .queued)
+        precondition(fromPhoto ? commands.photos == 1 : commands.starts == 1)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRBothModesInactive() {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        let count = commands.optionRequests.count
+        client.observeOneRStatus(serial)
+        client.observeOneRStatus(photoSelector)
+        client.observeOneRStatus(photoDisplay)
+        separate.videoSubMode = 100
+        separate.photoSubMode = 100
+        waitUntil { commands.optionRequests.dropFirst(count).contains([40]) }
+        waitForNextOneRStatus(client, commands, events)
+        precondition(client.send(.capturePhoto).status == .skipped, "Two inactive families must retire older Photo feedback")
+        precondition(events.updates.last?.currentMode == nil && commands.photos == 0 && commands.starts == 0)
+        client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRPhotoAfterFailedRead() {
+        let (client, events, commands, separate) = makeOneRInVideo()
+        commands.holdOptions = true
+        let photo = client.send(.setMode(.photo))
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        // The write was accepted but the camera is still in Video. Lose one
+        // individual read and let the combined request return two zeroes.
+        let count = commands.optionRequests.count
+        commands.optionsError = NSError(domain: "SDKTest", code: 206)
+        commands.holdOptions = false
+        commands.releaseOptions()
+        commands.optionsError = nil
+        waitUntil { commands.optionRequests.dropFirst(count).contains([40]) || events.results.contains { $0.id == photo.id } }
+        precondition(commands.optionRequests.dropFirst(count).contains([41, 40]))
+        precondition(!events.results.contains { $0.id == photo.id } && events.updates.last?.pendingSDKMode == .photo)
+        precondition(client.send(.capturePhoto).status == .skipped && commands.photos == 0)
+        separate.videoSubMode = 100
+        separate.photoSubMode = 0
+        waitUntil { events.results.contains { $0.id == photo.id && $0.status == .sent } }
+        precondition(commands.modeChanges == 2 && events.updates.last?.currentMode == .photo)
+        precondition(client.send(.capturePhoto).status == .queued && commands.photos == 1)
         client.disconnectManagedConnection()
     }
 
@@ -429,6 +753,23 @@ enum Insta360SDKAdapterRegression {
         optional.disconnectManagedConnection()
 
         checkOneRModeConfirmation()
+        checkOneRSeparateModeReads()
+        checkOneRStartDuringPoll()
+        checkOneRStartAfterFailedRead(recover: true)
+        checkOneRStartAfterFailedRead(recover: false)
+        checkOneRDisplaySupersededByPhoto(submode: 0)
+        checkOneRDisplaySupersededByPhoto(submode: 1) // HDR Photo
+        checkOneRCameraModeChange()
+        checkOneRFirstProbe(reversed: false)
+        checkOneRFirstProbe(reversed: true)
+        for fromPhoto in [false, true] {
+            checkOneRRapidModeChanges(fromPhoto: fromPhoto, intermediateDisplay: true)
+            checkOneRRapidModeChanges(fromPhoto: fromPhoto, intermediateDisplay: false)
+        }
+        checkOneRContradictoryVideoRead(fromPhoto: false)
+        checkOneRContradictoryVideoRead(fromPhoto: true)
+        checkOneRBothModesInactive()
+        checkOneRPhotoAfterFailedRead()
         print("Insta360 SDK adapter regressions passed: initialization, per-camera routing, ONE R mode feedback, X3 capture, stale replies/delegates, capture supersession, status polling and cleanup (SDK double).")
     }
 }

@@ -5,7 +5,7 @@ import Foundation
 /// and 18MP display messages qualify. Never interpret battery or preview data.
 struct Insta360OneRModeFeedback {
     private var identityConfirmed = false
-    private var hasReceivedSelector = false
+    private var requiresDisplayEvidence = false
     private var observation: (mode: CaptureMode, time: TimeInterval)?
     private var displayMatches = false
 
@@ -17,7 +17,7 @@ struct Insta360OneRModeFeedback {
             return
         }
         if data.count == 11, data.starts(with: [0xFE, 0xEF, 0xFE, 0x02, 0x00, 0x05, 0x00, 0x28, 0x17]) {
-            hasReceivedSelector = true
+            requiresDisplayEvidence = true
             displayMatches = false
             switch Array(data.suffix(2)) {
             case [0x01, 0x60]: observation = (.video, now)
@@ -48,11 +48,30 @@ struct Insta360OneRModeFeedback {
 
     mutating func invalidateMode() { observation = nil }
 
+    mutating func discardEvidenceIncompatible(with possibleMode: CaptureMode?) {
+        if observation?.mode != possibleMode { invalidateMode() }
+        if possibleMode != .photo { requiresDisplayEvidence = true }
+    }
+
+    mutating func resolveSeparateMode(photoSubMode: UInt32, videoSubMode: UInt32) -> CaptureMode? {
+        // Only a second zero pair is compatible with the earlier display evidence.
+        guard photoSubMode != 0 || videoSubMode != 0 else { return nil }
+        invalidateMode()
+        let oneActiveFamily = (photoSubMode == 100) != (videoSubMode == 100)
+        let mode = oneActiveFamily
+            ? Insta360SDKSession.mode(photoSubMode: photoSubMode, videoSubMode: videoSubMode)
+            : nil
+        if mode != .photo { requiresDisplayEvidence = true }
+        return mode
+    }
+
     func modeForZeroPair(at now: TimeInterval) -> CaptureMode? {
-        // A standalone ONE R may never send remote display packets. Preserve
-        // SDK Photo priority until a selector arrives. Once seen, stale or
-        // conflicting display data must leave the shutter unavailable.
-        guard hasReceivedSelector else { return .photo }
+        // Preserve standalone Photo until a selector or individual reads
+        // show that the zero pair cannot establish normal Photo.
+        return requiresDisplayEvidence ? confirmedDisplayMode(at: now) : .photo
+    }
+
+    func confirmedDisplayMode(at now: TimeInterval) -> CaptureMode? {
         guard identityConfirmed, displayMatches, let observation,
               (0...Insta360SDKSession.statusLifetime).contains(now - observation.time) else { return nil }
         return observation.mode
@@ -84,7 +103,19 @@ final class Insta360SDKSession {
     }
     var isBusy: Bool { pending != nil }
 
-    func invalidateMode() { currentMode = nil }
+    func needsOneRModeProbe(state: CameraRecordingState, mode: CaptureMode?) -> Bool {
+        guard let pending, pending.acceptedAt != nil else { return false }
+        switch pending.result.command {
+        case .setMode(let target): return mode != target
+        case .startRecording: return state == .recording && !Self.isVideoMode(mode)
+        default: return false
+        }
+    }
+
+    func invalidateMode(discardInFlightRead: Bool = false) {
+        currentMode = nil
+        if discardInFlightRead { observationToken = UUID() }
+    }
 
     init(cameraID: UUID, cameraName: String) {
         self.cameraID = cameraID
@@ -100,12 +131,14 @@ final class Insta360SDKSession {
             // to Video when the Photo family is active.
             return photoSubMode == 0 ? .photo : nil
         }
+        return videoMode(subMode: videoSubMode)
+    }
+
+    static func videoMode(subMode: UInt32) -> CaptureMode? {
         // SDK v1.11.3 defines video submodes 0...15 (Normal through PTZ).
         // Values between that range and the inactive sentinel remain unknown.
-        if videoSubMode <= 15 {
-            return videoSubMode == 0 ? .video : .cameraVideo
-        }
-        return nil
+        guard subMode <= 15 else { return nil }
+        return subMode == 0 ? .video : .cameraVideo
     }
 
     private static func isVideoMode(_ mode: CaptureMode?) -> Bool {

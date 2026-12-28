@@ -43,7 +43,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
     private var beganAt: TimeInterval = 0
     private var nextStatusAt: TimeInterval = 0
     private var nextTelemetryAt: TimeInterval = 0
-    private var queryBeganAt: TimeInterval?
+    private var statusQuery: (beganAt: TimeInterval, oneRMode: CaptureMode?)?
     private struct TelemetryRequest {
         let id = UUID()
         let beganAt: TimeInterval
@@ -60,6 +60,9 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
     private var lastModeReadback: String?
     private var oneRFeedback = Insta360OneRModeFeedback()
     private var usesOneRZeroPair = false
+    private var oneRProbedCommandID: UUID?
+    private var oneRPrefersSeparateReads = false
+    private var lastOneRSeparateReadback: String?
     private let session: Insta360SDKSession
     private let onStatus: (UUID, CameraConnectionState, String?) -> Void
     private let onCameraStatus: (UUID, CameraStatusUpdate) -> Void
@@ -95,8 +98,22 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
 
     func observeOneRStatus(_ data: Data) {
         guard cameraModel == .insta360OneR, manager != nil else { return }
-        oneRFeedback.receive(data, cameraName: cameraName, at: now)
+        let time = now
+        let previousDisplay = oneRFeedback.confirmedDisplayMode(at: time)
+        oneRFeedback.receive(data, cameraName: cameraName, at: time)
         if usesOneRZeroPair { nextStatusAt = 0 }
+        guard let display = oneRFeedback.confirmedDisplayMode(at: time), display != previousDisplay else { return }
+        if oneRPrefersSeparateReads, let current = session.currentMode {
+            guard (current == .photo) != (display == .photo) else { return }
+        } else {
+            // Even with the shutter disabled, a second switch supersedes the
+            // pending read. Repeated reports of the same mode let it finish.
+            guard let statusQuery, oneRPrefersSeparateReads || statusQuery.oneRMode != nil,
+                  statusQuery.oneRMode != display else { return }
+        }
+        session.invalidateMode(discardInFlightRead: true)
+        nextStatusAt = 0
+        publish()
     }
 
     private func expireOneRModeIfNeeded() {
@@ -162,7 +179,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         connectTask = nil
         device = nil
         commands = nil
-        queryBeganAt = nil
+        statusQuery = nil
         telemetryRequest = nil
         nextStatusAt = 0
         nextTelemetryAt = 0
@@ -175,6 +192,9 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         lastModeReadback = nil
         oneRFeedback = Insta360OneRModeFeedback()
         usesOneRZeroPair = false
+        oneRProbedCommandID = nil
+        oneRPrefersSeparateReads = false
+        lastOneRSeparateReadback = nil
         session.end()
         if holdsRuntime {
             holdsRuntime = false
@@ -192,11 +212,14 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         let result = session.send(command, at: now)
         guard result.status == .queued else { return result }
         let token = generation
-        let completion: (Error?) -> Void = { [weak self] error in
+        let completion: (Error?, [NSNumber]?) -> Void = { [weak self] error, successTypes in
             DispatchQueue.main.async {
-                guard let self, self.generation == token else { return }
-                guard self.session.pendingID == result.id else { return }
-                if case .setMode = command { self.oneRFeedback.invalidateMode() }
+                guard let self, self.generation == token, self.session.pendingID == result.id else { return }
+                if case let .setMode(mode) = command, self.cameraModel == .insta360OneR {
+                    self.oneRFeedback.invalidateMode()
+                    let fields = successTypes?.map(\.stringValue).joined(separator: ",") ?? "nil"
+                    self.log("SDK mode write: requested=\(Self.modeOption(mode)), successTypes=[\(fields)], error=\(error?.localizedDescription ?? "none").")
+                }
                 self.session.accepted(result.id, error: error, at: self.now)
                 self.log("\(command.label): \(error?.localizedDescription ?? "SDK accepted; awaiting status").")
                 self.nextStatusAt = 0
@@ -204,23 +227,26 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         }
         switch command {
         case .startRecording:
-            commands.startCapture(with: nil, completion: completion)
+            commands.startCapture(with: nil) { completion($0, nil) }
         case .stopRecording:
-            commands.stopCapture(with: nil) { error, _ in completion(error) }
+            commands.stopCapture(with: nil) { error, _ in completion(error, nil) }
         case .capturePhoto:
-            commands.takePicture(with: nil) { error, _ in completion(error) }
+            commands.takePicture(with: nil) { error, _ in completion(error, nil) }
         case .setMode(let mode):
             lastModeReadback = nil
+            lastOneRSeparateReadback = nil
             publish()
             let options = INSCameraOptions()
-            let type = NSNumber(value: (mode == .video
-                ? INSCameraOptionsType.videoSubMode : .photoSubMode).rawValue)
             if mode == .video { options.videoSubMode = 0 } else { options.photoSubMode = 0 }
-            commands.setOptions(options, forTypes: [type]) { error, _ in completion(error) }
+            commands.setOptions(options, forTypes: [Self.modeOption(mode)], completion: completion)
         default:
             break // Rejected by session.send before any SDK call.
         }
         return result
+    }
+
+    private static func modeOption(_ mode: CaptureMode) -> NSNumber {
+        NSNumber(value: (mode == .video ? INSCameraOptionsType.videoSubMode : .photoSubMode).rawValue)
     }
 
     private func pump() {
@@ -264,8 +290,8 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
             telemetryRequest?.expired = true
             log("SDK battery/storage request expired; capture polling continues.")
         }
-        if let queryBeganAt {
-            if now - queryBeganAt >= 30 { fail("SDK status request timed out; closing the session.") }
+        if let statusQuery {
+            if now - statusQuery.beganAt >= 30 { fail("SDK status request timed out; closing the session.") }
             return
         }
         if now >= nextStatusAt {
@@ -277,7 +303,8 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
 
     private func readStatus() {
         guard let commands else { return }
-        queryBeganAt = now
+        let time = now
+        statusQuery = (time, oneRPrefersSeparateReads ? oneRFeedback.confirmedDisplayMode(at: time) : nil)
         let token = generation
         let commandID = session.pendingID
         let observationToken = session.observationToken
@@ -285,7 +312,7 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
             DispatchQueue.main.async {
                 guard let self, self.generation == token else { return }
                 guard error == nil, let status else {
-                    self.queryBeganAt = nil
+                    self.statusQuery = nil
                     self.nextStatusAt = self.now + 1
                     self.log("SDK capture status failed: \(error?.localizedDescription ?? "missing status").")
                     return
@@ -293,29 +320,28 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                 let observedAt = self.now
                 let recordingState = Insta360SDKSession.recordingState(rawValue: status.state.rawValue)
                 let elapsed = UInt32(clamping: status.captureTime)
+                let finishMode: (CaptureMode?) -> Void = { [weak self] mode in
+                    self?.finishStatus(recordingState, mode: mode, elapsed: elapsed,
+                        observedAt: observedAt, commandID: commandID, observationToken: observationToken)
+                }
                 // Capture status remains the health signal while recording.
                 // Mode must be read again for transitions and pending commands.
                 if recordingState == .recording, self.session.recordingState == .recording,
                    !self.session.isBusy, let mode = self.session.currentMode {
-                    self.finishStatus(recordingState, mode: mode, elapsed: elapsed,
-                        observedAt: observedAt, commandID: commandID, observationToken: observationToken)
+                    finishMode(mode)
                     return
                 }
-                let photoType = NSNumber(value: INSCameraOptionsType.photoSubMode.rawValue)
-                let videoType = NSNumber(value: INSCameraOptionsType.videoSubMode.rawValue)
+                if self.oneRPrefersSeparateReads {
+                    self.readOneRModeSeparately(token: token, observationToken: observationToken,
+                        observedAt: observedAt, afterZeroPair: false, completion: finishMode)
+                    return
+                }
+                let photoType = Self.modeOption(.photo)
+                let videoType = Self.modeOption(.video)
                 let readMode: (Error?, INSCameraOptions?, [NSNumber]?) -> Void = { [weak self] error, options, successTypes in
                     DispatchQueue.main.async {
-                        guard let self, self.generation == token else { return }
-                        // Mode reads can take longer than a capture status stays fresh.
-                        // Discard the pair before it can confirm a pending command.
-                        guard self.session.observationToken == observationToken,
-                              self.now - observedAt <= Insta360SDKSession.statusLifetime else {
-                            self.queryBeganAt = nil
-                            self.nextStatusAt = 0
-                            self.session.tick(at: self.now)
-                            self.publish()
-                            return
-                        }
+                        guard let self, self.validateModeRead(token: token, observationToken: observationToken,
+                            observedAt: observedAt) else { return }
                         // The SDK contract says nil error means all requested
                         // options succeeded; successTypes itself is nullable.
                         let successful = error == nil ? [photoType, videoType] : (successTypes ?? [])
@@ -346,8 +372,18 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                             self.log("SDK capture mode is unknown (\(values)): \(error?.localizedDescription ?? "unsupported or incomplete mode response").")
                             self.nextModeErrorLogAt = self.now + 30
                         }
-                        self.finishStatus(recordingState, mode: captureMode, elapsed: elapsed,
-                            observedAt: observedAt, commandID: commandID, observationToken: observationToken)
+                        if self.cameraModel == .insta360OneR, photoSubMode == 0, videoSubMode == 0,
+                           let commandID, self.oneRProbedCommandID != commandID,
+                           self.session.needsOneRModeProbe(state: recordingState, mode: captureMode) {
+                            self.oneRProbedCommandID = commandID
+                            // A probe checks the requested mode (Video for Start).
+                            // Its target can reject stale replies, never authorize a shutter.
+                            self.statusQuery?.oneRMode = self.session.pendingMode ?? .video
+                            self.readOneRModeSeparately(token: token, observationToken: observationToken,
+                                observedAt: observedAt, afterZeroPair: true, completion: finishMode)
+                            return
+                        }
+                        finishMode(captureMode)
                     }
                 }
                 if self.cameraModel == .insta360OneR {
@@ -362,11 +398,96 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
         }
     }
 
+    // A superseded or expired poll says nothing about which read method works.
+    // Release the query without delivering a mode result to the current command.
+    private func validateModeRead(token: UUID, observationToken: UUID, observedAt: TimeInterval) -> Bool {
+        guard generation == token else { return false }
+        let time = now
+        session.tick(at: time)
+        guard session.observationToken == observationToken,
+              time - observedAt <= Insta360SDKSession.statusLifetime else {
+            statusQuery = nil
+            nextStatusAt = 0
+            publish()
+            return false
+        }
+        return true
+    }
+
+    // Older cameras can reply successfully with both families at zero. Try
+    // each field separately; do not resend the command or infer a mode. Both
+    // observations must be fresh and uniquely identify the active family.
+    private func readOneRModeSeparately(token: UUID, observationToken: UUID,
+                                       observedAt: TimeInterval, afterZeroPair: Bool,
+                                       completion: @escaping (CaptureMode?) -> Void) {
+        guard let commands else { return }
+        let finish: (CaptureMode?) -> Void = { [weak self] mode in
+            guard let self else { return }
+            self.oneRPrefersSeparateReads = mode != nil
+            // Only a probe following a fresh combined zero pair can use its display feedback.
+            let fallback = mode == nil && afterZeroPair ? self.oneRFeedback.modeForZeroPair(at: self.now) : nil
+            self.usesOneRZeroPair = fallback != nil
+            completion(mode ?? fallback)
+        }
+        let videoType = Self.modeOption(.video)
+        let photoType = Self.modeOption(.photo)
+        let request = INSCameraRequestOptions()
+        request.timeout = 2
+        commands.getOptionsWithTypes([videoType], requestOptions: request) { [weak self] error, options, successTypes in
+            DispatchQueue.main.async {
+                guard let self, self.validateModeRead(token: token, observationToken: observationToken,
+                    observedAt: observedAt) else { return }
+                let video = error == nil && (successTypes?.contains(videoType) ?? true) ? options?.videoSubMode : nil
+                let videoFields = successTypes?.map(\.stringValue).joined(separator: ",") ?? "nil"
+                let videoReadback = "videoSubMode=\(video.map(String.init) ?? "unavailable"), successTypes=[\(videoFields)], error=\(error?.localizedDescription ?? "none")"
+                guard let video else {
+                    self.logOneRSeparateReadback(videoReadback)
+                    finish(nil)
+                    return
+                }
+                // Zero is ambiguous on ONE R. A nonzero reply can rule out
+                // the previous mode, but cannot enable a shutter on its own.
+                if video != 0 {
+                    let possibleMode = video == 100 ? .photo : Insta360SDKSession.videoMode(subMode: video)
+                    self.oneRFeedback.discardEvidenceIncompatible(with: possibleMode)
+                    // A return to the ruled-out display is a new switch, even
+                    // if it matches the display when this poll began.
+                    if self.oneRPrefersSeparateReads, self.statusQuery?.oneRMode != possibleMode {
+                        self.statusQuery?.oneRMode = nil
+                    }
+                    if let current = self.session.currentMode, current != possibleMode {
+                        self.session.invalidateMode()
+                        self.publish()
+                    }
+                }
+                let photoRequest = INSCameraRequestOptions()
+                photoRequest.timeout = 2
+                commands.getOptionsWithTypes([photoType], requestOptions: photoRequest) { [weak self] error, options, successTypes in
+                    DispatchQueue.main.async {
+                        guard let self, self.validateModeRead(token: token, observationToken: observationToken,
+                            observedAt: observedAt) else { return }
+                        let photo = error == nil && (successTypes?.contains(photoType) ?? true) ? options?.photoSubMode : nil
+                        let photoFields = successTypes?.map(\.stringValue).joined(separator: ",") ?? "nil"
+                        self.logOneRSeparateReadback(videoReadback + "; photoSubMode=\(photo.map(String.init) ?? "unavailable"), successTypes=[\(photoFields)], error=\(error?.localizedDescription ?? "none")")
+                        guard let photo else { finish(nil); return }
+                        finish(self.oneRFeedback.resolveSeparateMode(photoSubMode: photo, videoSubMode: video))
+                    }
+                }
+            }
+        }
+    }
+
+    private func logOneRSeparateReadback(_ readback: String) {
+        guard readback != lastOneRSeparateReadback else { return }
+        lastOneRSeparateReadback = readback
+        log("ONE R individual mode reads: \(readback).")
+    }
+
     private func finishStatus(
         _ state: CameraRecordingState, mode: CaptureMode?, elapsed: UInt32,
         observedAt: TimeInterval, commandID: UUID?, observationToken: UUID
     ) {
-        queryBeganAt = nil
+        statusQuery = nil
         nextStatusAt = now + 1
         session.tick(at: now)
         let accepted = session.observe(state: state, mode: mode, at: observedAt,

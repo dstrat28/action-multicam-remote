@@ -65,6 +65,7 @@ public protocol INSCameraBasicCommands: AnyObject {
 public final class SDKTestCommands: INSCameraBasicCommands {
     public var status = INSCameraCaptureStatus()
     public var options = INSCameraOptions()
+    public var separateModeReadOptions: INSCameraOptions?
     public var holdOptions = false
     public var holdStatus = false
     public var heldStatus: ((Error?, INSCameraCaptureStatus?) -> Void)?
@@ -122,13 +123,27 @@ public final class SDKTestCommands: INSCameraBasicCommands {
         optionRequests.append(types)
         if holdOptions || (holdTelemetry && types.contains(NSNumber(value: INSCameraOptionsType.batteryStatus.rawValue))) {
             heldOptions.append((types, completion))
+            return
         }
-        else { completion(optionsError, options, successTypesOverride ?? (includeSuccessTypes ? types : nil)) }
+        respondToOptions(types, completion)
+    }
+    private func respondToOptions(_ types: [NSNumber], _ completion: (Error?, INSCameraOptions?, [NSNumber]?) -> Void) {
+        let value: INSCameraOptions
+        if types == [40] || types == [41] {
+            // The next simulated mode change must not mutate an already delivered reply.
+            let mode = separateModeReadOptions ?? options
+            value = INSCameraOptions()
+            value.photoSubMode = mode.photoSubMode
+            value.videoSubMode = mode.videoSubMode
+        } else {
+            value = options
+        }
+        completion(optionsError, value, successTypesOverride ?? (includeSuccessTypes ? types : nil))
     }
     public func releaseOptions() {
         let held = heldOptions; heldOptions = []
         for (types, completion) in held {
-            completion(optionsError, options, successTypesOverride ?? (includeSuccessTypes ? types : nil))
+            respondToOptions(types, completion)
         }
     }
 }
