@@ -326,15 +326,19 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
             oneRPrefersSeparateReads = true
             oneRRecoveryAt = nil
         }
-        statusQuery = (time, oneRPrefersSeparateReads ? oneRFeedback.confirmedDisplayMode(at: time) : nil, nil)
         let token = generation
         let commandID = session.pendingID
         let observationToken = session.observationToken
+        // Cover the whole ONE R poll, including the capture-status request
+        // that precedes the individual mode reads.
+        statusQuery = (time, oneRPrefersSeparateReads ? oneRFeedback.confirmedDisplayMode(at: time) : nil,
+                       oneRPrefersSeparateReads ? observationToken : nil)
         commands.getCurrentCaptureStatus { [weak self] error, status in
             DispatchQueue.main.async {
                 guard let self, self.generation == token else { return }
                 guard error == nil, let status else {
                     self.statusQuery = nil
+                    self.session.cancelWaitingShutter()
                     self.nextStatusAt = self.now + 1
                     self.log("SDK capture status failed: \(error?.localizedDescription ?? "missing status").")
                     return
@@ -445,7 +449,6 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                                        observedAt: TimeInterval, afterZeroPair: Bool,
                                        completion: @escaping (CaptureMode?) -> Void) {
         guard let commands else { return }
-        statusQuery?.oneRReadToken = observationToken
         let finish: (CaptureMode?) -> Void = { [weak self] mode in
             guard let self else { return }
             // Only recover a read method that previously worked on this

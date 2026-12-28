@@ -153,10 +153,16 @@ enum Insta360SDKAdapterRegression {
 
     private static func checkOneRStartDuringPoll() {
         let (client, events, commands, _) = makeOneRInVideo()
-        commands.holdOptions = true
-        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        commands.holdStatus = true
+        waitUntil { commands.heldStatus != nil }
         let start = client.send(.startRecording)
         precondition(start.status == .queued && commands.starts == 0)
+        commands.holdOptions = true
+        commands.holdStatus = false
+        commands.heldStatus?(nil, commands.status)
+        commands.heldStatus = nil
+        waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        precondition(commands.starts == 0)
         commands.holdOptions = false
         commands.releaseOptions()
         waitUntil { commands.starts == 1 }
@@ -169,6 +175,34 @@ enum Insta360SDKAdapterRegression {
         waitUntil { events.results.contains { $0.id == stop.id && $0.status == .sent } }
         precondition(commands.modeChanges == 1 && commands.starts == 1 && commands.stops == 1)
         client.disconnectManagedConnection()
+    }
+
+    private static func checkOneRPendingCaptureStatus() {
+        enum Outcome { case switchedToPhoto, statusFailed, stopped }
+        for outcome in [Outcome.switchedToPhoto, .statusFailed, .stopped] {
+            let (client, events, commands, separate) = makeOneRInVideo()
+            commands.holdStatus = true
+            waitUntil { commands.heldStatus != nil }
+            let start = client.send(.startRecording)
+            precondition(start.status == .queued && commands.starts == 0)
+            if outcome == .switchedToPhoto {
+                separate.videoSubMode = 100
+                separate.photoSubMode = 0
+            } else if outcome == .stopped {
+                precondition(client.send(.stopRecording).status == .queued && commands.stops == 1)
+            }
+            commands.holdStatus = false
+            if outcome == .statusFailed {
+                commands.heldStatus?(NSError(domain: "SDKTest", code: -1001), nil)
+            } else {
+                commands.heldStatus?(nil, commands.status)
+            }
+            commands.heldStatus = nil
+            waitUntil { events.results.contains { $0.id == start.id && $0.status == .failed } }
+            waitForNextOneRStatus(client, commands, events)
+            precondition(commands.starts == 0 && commands.photos == 0 && commands.modeChanges == 1)
+            client.disconnectManagedConnection()
+        }
     }
 
     private static func checkOneRShutterWhileSwitching() {
@@ -839,6 +873,7 @@ enum Insta360SDKAdapterRegression {
         checkOneRModeConfirmation()
         checkOneRSeparateModeReads()
         checkOneRStartDuringPoll()
+        checkOneRPendingCaptureStatus()
         checkOneRShutterWhileSwitching()
         checkOneRShutterCancellation()
         checkOneRIdleReadRecovery()

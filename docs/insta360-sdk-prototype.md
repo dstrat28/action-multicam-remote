@@ -290,8 +290,9 @@ first SDK reply has already ruled out that mode.
 A selector alone can be a preview and does not override a mode confirmed
 by individual reads.
 
-If a shutter tap arrives during the individual reads, it waits for that
-same poll to confirm a stopped camera in the requested mode. Stop remains
+Once polls use individual mode reads, a shutter tap during a poll waits
+for that same poll to confirm a stopped camera in the requested mode.
+This includes the initial capture-status request. Stop remains
 immediate. A failed, expired or superseded check cancels the tap. A later
 poll cannot send it. Start still requires a separate recording confirmation
 after the camera accepts the command.
