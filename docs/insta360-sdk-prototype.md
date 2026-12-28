@@ -268,7 +268,9 @@ When a combined read returns two zeroes, the adapter can read each field
 separately once per accepted mode change or Start. For a mode change, it
 tries this extra pair if the display does not confirm the requested mode.
 For Start, it only tries the pair if fresh status shows recording but Video
-remains unconfirmed.
+remains unconfirmed. If a verified display update contradicts the requested
+mode during this probe, the adapter discards the pending read and resumes
+normal polling without repeating the write or probe.
 
 The first reply can immediately disable a conflicting shutter and clear
 its older display evidence, even if the Photo reply never arrives. Inactive
@@ -281,8 +283,11 @@ submodes such as HDR Photo leave the shutter unavailable.
 After a supported result, polls use individual reads until a read fails or
 the camera disconnects. If the camera's verified display changes from Video
 to Photo or back, the adapter immediately disables the old shutter, discards
-any poll already in flight and requests fresh SDK status. A selector alone
-can be a preview and does not override a mode confirmed by individual reads.
+any poll already in flight and requests fresh SDK status. If the camera
+switches again while the shutter is disabled, the new display mode also
+supersedes that poll. Repeat reports of the same mode let the poll finish.
+A selector alone can be a preview and does not override a mode confirmed
+by individual reads.
 
 An expired or superseded poll leaves the read preference intact. Ambiguous,
 partial or late replies alone cannot authorize Video. The adapter
@@ -323,11 +328,11 @@ remembered X5 route in SDK-free builds. SDK failures retain SDK routing on recon
 our handwritten SDK double: initialization/shutdown, independent cameras,
 commands, pre-command replies, late connection/delegate callbacks, status
 polling during UI tracking, X6 storage selection, and disconnect cleanup.
-ONE R cases include camera-side mode changes during and between polls, Start
-during a poll, older Video display packets followed by normal or HDR Photo,
-and failed individual reads during Start or a Photo switch. The Start tests
-check that a second ambiguous result leaves Stop
-available without another probe or shutter command.
+ONE R cases include rapid camera-side switches in both directions, repeated
+display reports, Start during a poll, older Video display packets followed by
+normal or HDR Photo, and failed individual reads during Start or a Photo switch.
+The Start tests check that a second ambiguous result leaves Stop available
+without another probe or shutter command.
 The double provides no evidence that vendor internals or camera firmware behave
 identically. Native device builds verify the supplied headers and linker inputs.
 

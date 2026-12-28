@@ -128,8 +128,16 @@ public final class SDKTestCommands: INSCameraBasicCommands {
         respondToOptions(types, completion)
     }
     private func respondToOptions(_ types: [NSNumber], _ completion: (Error?, INSCameraOptions?, [NSNumber]?) -> Void) {
-        let singleMode = types == [40] || types == [41]
-        let value = singleMode ? (separateModeReadOptions ?? options) : options
+        let value: INSCameraOptions
+        if types == [40] || types == [41] {
+            // The next simulated mode change must not mutate an already delivered reply.
+            let mode = separateModeReadOptions ?? options
+            value = INSCameraOptions()
+            value.photoSubMode = mode.photoSubMode
+            value.videoSubMode = mode.videoSubMode
+        } else {
+            value = options
+        }
         completion(optionsError, value, successTypesOverride ?? (includeSuccessTypes ? types : nil))
     }
     public func releaseOptions() {
