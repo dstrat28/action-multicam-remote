@@ -285,7 +285,8 @@ the camera disconnects. If the camera's verified display changes from Video
 to Photo or back, the adapter immediately disables the old shutter, discards
 any poll already in flight and requests fresh SDK status. If the camera
 switches again while the shutter is disabled, the new display mode also
-supersedes that poll. Repeat reports of the same mode let the poll finish.
+supersedes that poll. A repeated display lets the poll finish unless the
+first SDK reply has already ruled out that mode.
 A selector alone can be a preview and does not override a mode confirmed
 by individual reads.
 

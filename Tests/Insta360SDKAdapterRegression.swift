@@ -305,7 +305,7 @@ enum Insta360SDKAdapterRegression {
         client.disconnectManagedConnection()
     }
 
-    private static func checkOneRRapidModeChanges(fromPhoto: Bool) {
+    private static func checkOneRRapidModeChanges(fromPhoto: Bool, intermediateDisplay: Bool) {
         let (client, events, commands, separate) = makeOneRInVideo()
         func sdkMode(photo: Bool) {
             separate.videoSubMode = photo ? 100 : 0
@@ -320,17 +320,26 @@ enum Insta360SDKAdapterRegression {
         waitUntil { events.updates.last?.currentMode == original }
         client.observeOneRStatus(serial)
         commands.holdOptions = true
-        showMode(photo: !fromPhoto)
+        // Without an intermediate display, the poll starts with the original
+        // mode. The first SDK reply is what rules that mode out.
+        showMode(photo: intermediateDisplay ? !fromPhoto : fromPhoto)
         waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
         sdkMode(photo: !fromPhoto)
+        if !intermediateDisplay {
+            client.observeOneRStatus(fromPhoto ? video : photoSelector) // Preview only.
+            if fromPhoto { separate.videoSubMode = 7 } // Advanced Video rules out Photo.
+        }
         commands.releaseOptions()
         waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
 
-        // Switch back before the poll for the intermediate mode finishes.
+        // Switch back while the second SDK reply is outstanding. Even when
+        // this matches the original display, it must supersede the stale pair.
         precondition(events.updates.last?.currentMode == nil)
+        let beforeReversal = events.updates.count
         showMode(photo: fromPhoto)
         commands.releaseOptions()
         waitUntil { commands.heldOptions.contains { $0.0 == [41] } }
+        precondition(events.updates.dropFirst(beforeReversal).allSatisfy { $0.currentMode == nil })
         precondition(client.send(.capturePhoto).status == .skipped && client.send(.startRecording).status == .skipped)
         precondition(events.updates.last?.currentMode == nil && commands.photos == 0 && commands.starts == 0)
 
@@ -339,6 +348,7 @@ enum Insta360SDKAdapterRegression {
         sdkMode(photo: fromPhoto)
         commands.releaseOptions()
         waitUntil { commands.heldOptions.contains { $0.0 == [40] } }
+        showMode(photo: fromPhoto)
         commands.holdOptions = false
         commands.releaseOptions()
         waitUntil { events.updates.last?.currentMode == original }
@@ -752,8 +762,10 @@ enum Insta360SDKAdapterRegression {
         checkOneRCameraModeChange()
         checkOneRFirstProbe(reversed: false)
         checkOneRFirstProbe(reversed: true)
-        checkOneRRapidModeChanges(fromPhoto: false)
-        checkOneRRapidModeChanges(fromPhoto: true)
+        for fromPhoto in [false, true] {
+            checkOneRRapidModeChanges(fromPhoto: fromPhoto, intermediateDisplay: true)
+            checkOneRRapidModeChanges(fromPhoto: fromPhoto, intermediateDisplay: false)
+        }
         checkOneRContradictoryVideoRead(fromPhoto: false)
         checkOneRContradictoryVideoRead(fromPhoto: true)
         checkOneRBothModesInactive()

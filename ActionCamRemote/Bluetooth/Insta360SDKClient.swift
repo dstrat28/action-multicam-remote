@@ -450,6 +450,11 @@ final class Insta360SDKClient: NSObject, BLECameraDeviceClient {
                 if video != 0 {
                     let possibleMode = video == 100 ? .photo : Insta360SDKSession.videoMode(subMode: video)
                     self.oneRFeedback.discardEvidenceIncompatible(with: possibleMode)
+                    // A return to the ruled-out display is a new switch, even
+                    // if it matches the display when this poll began.
+                    if self.oneRPrefersSeparateReads, self.statusQuery?.oneRMode != possibleMode {
+                        self.statusQuery?.oneRMode = nil
+                    }
                     if let current = self.session.currentMode, current != possibleMode {
                         self.session.invalidateMode()
                         self.publish()
