@@ -34,6 +34,55 @@ enum DJINanoProtocolRegression {
         precondition(wakeFrame[8] == 0x40)
         precondition(wakeFrame[9] == 0x53 && wakeFrame[10] == 0x10)
 
+        // Explicit Action wake is a separate, finite protocol exchange.
+        var probe = DJIActionWakeProbe()
+        let begin = probe.begin()
+        precondition(begin.writes.count == 2 && probe.phase == .pairing)
+        precondition(begin.writes.allSatisfy(DJINanoProtocol.isValidFrame))
+        precondition(probe.begin().writes.isEmpty)
+        let pairReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
+                                             destination: 0x02, flags: 0xC0,
+                                             commandSet: 0x07, commandID: 0x45,
+                                             payload: Data([0, 1]))
+        var badReply = pairReply
+        badReply[badReply.count - 1] ^= 1
+        precondition(probe.receive(badReply).writes.isEmpty && probe.phase == .pairing)
+        precondition(probe.receive(Data(pairReply.prefix(8))).writes.isEmpty)
+        let wake = probe.receive(Data(pairReply.dropFirst(8)))
+        precondition(wake.writes.count == 2 && probe.phase == .wake)
+        precondition(wake.writes[1][9] == 0x53 && wake.writes[1][10] == 0x10)
+        precondition(probe.receive(pairReply).writes.isEmpty, "never send wake twice")
+        let wakeReply = DJINanoProtocol.frame(sequenceNumber: 0x8053, source: 0x1C,
+                                             destination: 0x02, flags: 0x80,
+                                             commandSet: 0x53, commandID: 0x10,
+                                             payload: Data([0xE0]))
+        let completed = probe.receive(wakeReply)
+        precondition(completed.finished && probe.phase == .finished)
+        precondition(completed.log?.contains("E0") == true)
+        precondition(probe.receive(wakeReply).writes.isEmpty)
+        precondition(probe.begin().writes.isEmpty)
+        var approvalProbe = DJIActionWakeProbe()
+        _ = approvalProbe.begin()
+        let approvalNeeded = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
+                                                   destination: 0x02, flags: 0xC0,
+                                                   commandSet: 0x07, commandID: 0x45,
+                                                   payload: Data([0, 2]))
+        precondition(approvalProbe.receive(approvalNeeded).writes.isEmpty && approvalProbe.phase == .approval)
+        let approved = DJINanoProtocol.frame(sequenceNumber: 0x6666, source: 0x07,
+                                             destination: 0x02, flags: 0x40,
+                                             commandSet: 0x07, commandID: 0x46, payload: Data([1]))
+        let approvedStep = approvalProbe.receive(approved)
+        precondition(approvedStep.writes.count == 3 && approvalProbe.phase == .wake)
+        precondition(approvedStep.writes[0][8] == 0xC0 && approvedStep.writes[0][10] == 0x46)
+        precondition(approvalProbe.finish("timeout").finished)
+        precondition(approvalProbe.receive(approved).writes.isEmpty)
+        var denied = DJIActionWakeProbe()
+        _ = denied.begin()
+        let deniedReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
+                                               destination: 0x02, flags: 0xC0,
+                                               commandSet: 0x07, commandID: 0x45, payload: Data([1, 1]))
+        precondition(denied.receive(deniedReply).finished && denied.phase == .finished)
+
         var status = Data(repeating: 0, count: 60)
         status[57] = 0x28
         precondition(DJINanoProtocol.shootingModeByte(from: status) == 0x28)

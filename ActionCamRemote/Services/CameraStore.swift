@@ -650,7 +650,8 @@ final class CameraStore {
         connect(requestedCamera, isWatchPeripheralProbe: false)
     }
 
-    private func connect(_ requestedCamera: DiscoveredCamera, isWatchPeripheralProbe: Bool) {
+    private func connect(_ requestedCamera: DiscoveredCamera, isWatchPeripheralProbe: Bool,
+                         experimentalActionWake: Bool = false) {
         guard !stopRecoveryDisconnectIDs.contains(requestedCamera.id) else { return }
         var camera = cameras.first(where: { $0.id == requestedCamera.id }) ?? requestedCamera
         let selection = camera.resolvedInsta360SDKSelection()
@@ -677,7 +678,7 @@ final class CameraStore {
             return
         }
 
-        let deferredDJIMessage = isWatchPeripheralProbe ? nil : djiConnectionDeferralMessage(for: camera)
+        let deferredDJIMessage = (isWatchPeripheralProbe || experimentalActionWake) ? nil : djiConnectionDeferralMessage(for: camera)
         let hasTriedSavedStopReconnect = savedStopReconnectAttemptedIDs.contains(camera.id)
         let isSavedStopReconnect = deferredDJIMessage != nil
             && camera.isPaired && camera.behavior.usesDJIRSDKControl
@@ -862,6 +863,7 @@ final class CameraStore {
                 },
                 isInitialPairing: !camera.isPaired,
                 requiresAwakeRSDKStatus: isWatchPeripheralProbe || isSavedStopReconnect,
+                experimentalActionWake: experimentalActionWake,
                 onCommandCompleted: { [weak self] result in
                     events.deliver({ [weak self] in self?.handleBLECommandCompletion(result) },
                         onDiscard: { [weak self] in self?.recordBLECommandOutcome(result) })
@@ -920,14 +922,15 @@ final class CameraStore {
             if isSavedStopReconnect {
                 savedStopReconnectAttemptedIDs.insert(camera.id)
             }
-            if stopState.needsReplay(camera.id) {
-                // Publish before queued advertisements can try the same recovery.
+            if stopState.needsReplay(camera.id) || experimentalActionWake {
+                // Publish before queued advertisements or a second tap can start another connection.
                 updateCamera(camera.id, state: .connecting, detail: nil)
             }
             // The camera may still be powering on when the Watch requests the link.
             scheduleConnectionTimeout(
                 for: camera.id,
-                minimumDelay: isWatchPeripheralProbe ? watchSavedPeripheralTimeoutDelay : .zero
+                minimumDelay: experimentalActionWake ? .seconds(35)
+                    : (isWatchPeripheralProbe ? watchSavedPeripheralTimeoutDelay : .zero)
             )
             let shouldForceGoProWakeConnection = camera.brand == .gopro
                 && (pendingStartCameraIDs.contains(camera.id)
@@ -954,6 +957,28 @@ final class CameraStore {
         reconnectTasksByCameraID[id]?.cancel()
         reconnectTasksByCameraID[id] = nil
         appendLog("Insta360 control method changed; cleared queued capture commands.")
+    }
+
+    func tryExperimentalDJIActionWake(_ requestedCamera: DiscoveredCamera) {
+        guard let camera = cameras.first(where: { $0.id == requestedCamera.id }),
+              camera.canTryExperimentalDJIActionWake, !isDemoMode else { return }
+        guard !passiveDJIProbeCameraIDs.contains(camera.id),
+              !pendingStartCameraIDs.contains(camera.id),
+              !stopState.needsReplay(camera.id),
+              !stopRecoveryDisconnectIDs.contains(camera.id) else {
+            appendLog("\(camera.name): Action wake probe skipped; another connection or capture operation is active.")
+            return
+        }
+        guard scanner.bluetoothState == .poweredOn,
+              scanner.peripheral(for: camera.id) != nil else {
+            appendLog("\(camera.name): Action wake probe cannot find a saved BLE peripheral; scanning for the camera.")
+            refreshWakeScan(for: camera)
+            return
+        }
+        reconnectTasksByCameraID.removeValue(forKey: camera.id)?.cancel()
+        lastConnectionAttemptByID.removeValue(forKey: camera.id)
+        appendLog("\(camera.name): explicit experimental DUML wake requested; no capture commands will be sent.")
+        connect(camera, isWatchPeripheralProbe: false, experimentalActionWake: true)
     }
 
     func connectAvailableCamera(_ camera: DiscoveredCamera) {

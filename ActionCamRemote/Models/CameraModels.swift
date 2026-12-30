@@ -1157,6 +1157,18 @@ struct DiscoveredCamera: Identifiable, Equatable, Codable {
         }
     }
 
+    /// Diagnostic-only experiment; deliberately does not make sleeping
+    /// Action cameras selectable for recording or the normal Wake flow.
+    var canTryExperimentalDJIActionWake: Bool {
+        guard isPaired, isSupportedByApp, brand == .dji,
+              [.djiOsmoAction4, .djiOsmoAction5Pro, .djiOsmoAction6].contains(model),
+              recordingState != .recording, recordingState != .starting else { return false }
+        switch connectionState {
+        case .discovered, .disconnected, .failed: return true
+        case .connecting, .connected, .reconnecting, .unsupported: return false
+        }
+    }
+
     var canWakeFromSleep: Bool {
         guard isPaired else { return false }
 

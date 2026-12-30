@@ -6,6 +6,7 @@ import Foundation
 enum DJIStopFeedbackRegression {
     static func main() async {
         checkRSDKRecordingAfterVerificationBurst()
+        await checkExperimentalActionWakeHandoff()
         let peripheral = CBPeripheral()
         let characteristic = CBCharacteristic(uuid: CBUUID(string: "FFF1"), properties: [.writeWithoutResponse, .notify])
         let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [characteristic])
@@ -107,6 +108,75 @@ enum DJIStopFeedbackRegression {
         await checkNanoPolling()
         await checkPairingRejection()
         print("DJI checks passed: R SDK verification backlog, Nano Stop confirmation, and pairing rejection.")
+    }
+
+    private static func checkExperimentalActionWakeHandoff() async {
+        let peripheral = CBPeripheral()
+        let notify = CBCharacteristic(uuid: CBUUID(string: "FFF4"), properties: [.notify, .write])
+        let writer = CBCharacteristic(uuid: CBUUID(string: "FFF5"), properties: [.notify, .writeWithoutResponse])
+        let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [notify, writer])
+        var states: [CameraConnectionState] = []
+        let client = DJIExperimentalBLEClient(cameraID: UUID(), cameraName: "Osmo Action 6",
+            cameraModel: .djiOsmoAction6, peripheral: peripheral,
+            onStatus: { _, state, _ in states.append(state) },
+            onCameraStatus: { _, _ in }, onProtocolActivity: { _ in }, onNanoPairingStatus: { _, _ in },
+            hasConfirmedAwakeNanoAdvertisement: false, onLog: { _ in },
+            experimentalActionWake: true,
+            onPairingRejected: { _, _ in preconditionFailure("Unexpected rejection") })
+        func receive(_ packet: Data) {
+            notify.value = packet
+            client.peripheral(peripheral, didUpdateValueFor: notify, error: nil)
+        }
+        func waitForPacedWrites() async {
+            try? await Task.sleep(for: .milliseconds(400))
+        }
+        client.didConnect()
+        client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
+        precondition(peripheral.writes.count == 1 && peripheral.writes[0].data == Data([1, 0]))
+        client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+        await waitForPacedWrites()
+        precondition(peripheral.writes.count == 3)
+        precondition(peripheral.writes.dropFirst().allSatisfy { $0.data.first == 0x55 })
+        precondition(client.send(.startRecording).status == .skipped)
+        receive(DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07, destination: 0x02,
+                                     flags: 0xC0, commandSet: 0x07, commandID: 0x45, payload: Data([0, 1])))
+        await waitForPacedWrites()
+        precondition(peripheral.writes.count == 5 && peripheral.writes.last?.data[9] == 0x53)
+        receive(DJINanoProtocol.frame(sequenceNumber: 0x8053, source: 0x1C, destination: 0x02,
+                                     flags: 0x80, commandSet: 0x53, commandID: 0x10, payload: Data([1, 0, 0, 0])))
+        precondition(peripheral.writes.last?.data.first == 0xAA)
+        precondition(!states.contains(.connected), "DUML wake ACK must not enable controls")
+        precondition(client.send(.startRecording).status == .skipped)
+        let verification = """
+            aa 33 00 02 00 00 00 00 01 00 98 2f 00 19 55 ff 00 00 00 00 00 00 00 00 00 00
+            00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 a0 79 a5 fa
+            """
+        receive(Data(verification.split(whereSeparator: \.isWhitespace).map { UInt8($0, radix: 16)! }))
+        precondition(client.send(.startRecording).status == .skipped, "Handshake alone is not awake status")
+        func checksum<T: FixedWidthInteger>(_ packet: Data, polynomial: T) -> T {
+            var value: T = 0x3AA3
+            for byte in packet {
+                value ^= T(byte)
+                for _ in 0..<8 { value = (value >> 1) ^ (value & 1 == 1 ? polynomial : 0) }
+            }
+            return value.littleEndian
+        }
+        var frame = Data([0xAA, 56, 0, 0x02, 0, 0, 0, 0, 2, 0])
+        let header = checksum(frame, polynomial: UInt16(0xA001))
+        frame.append(contentsOf: withUnsafeBytes(of: header, Array.init))
+        frame.append(contentsOf: [0x1D, 0x02])
+        var payload = Data(repeating: 0, count: 38)
+        payload[0] = 1; payload[1] = 1; payload[28] = 0
+        frame.append(payload)
+        let crc = checksum(frame, polynomial: UInt32(0xEDB88320))
+        frame.append(contentsOf: withUnsafeBytes(of: crc, Array.init))
+        receive(frame)
+        precondition(states.contains(.connected))
+        precondition(client.send(.startRecording).status == .sent)
+        precondition(peripheral.writes.last?.data.first == 0xAA && peripheral.writes.last?.data[13] == 0x03)
+        precondition(peripheral.writes.dropFirst(5).allSatisfy { $0.data.first == 0xAA },
+                     "All writes after wake must use R SDK only")
+        client.didDisconnect(error: nil)
     }
 
     private static func checkRSDKRecordingAfterVerificationBurst() {

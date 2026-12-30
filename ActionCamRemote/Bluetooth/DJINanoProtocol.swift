@@ -190,6 +190,16 @@ struct DJINanoProtocol {
         return bytes
     }
 
+    /// Validate complete frames before interpreting experimental wake replies.
+    static func isValidFrame(_ frame: Data) -> Bool {
+        let bytes = Array(frame)
+        guard bytes.count >= 13, bytes[0] == 0x55,
+              Int((UInt16(bytes[2]) << 8 | UInt16(bytes[1])) & 0x03FF) == bytes.count,
+              headerChecksum(for: Data(bytes.prefix(3))) == bytes[3] else { return false }
+        let crc = UInt16(bytes[bytes.count - 2]) | UInt16(bytes[bytes.count - 1]) << 8
+        return packetChecksum(for: Data(bytes.dropLast(2))) == crc
+    }
+
     static func shootingModeByte(from statusPayload: Data) -> UInt8? {
         statusPayload.count > 57 ? statusPayload[statusPayload.index(statusPayload.startIndex, offsetBy: 57)] : nil
     }
@@ -338,5 +348,117 @@ private extension Data {
         append(UInt8((value >> 8) & 0xFF))
         append(UInt8((value >> 16) & 0xFF))
         append(UInt8((value >> 24) & 0xFF))
+    }
+}
+
+
+// One explicit, bounded DUML wake experiment. This is not a camera-control
+// session: its only outgoing commands are session open, pairing, keepalive,
+// wake and narrowly scoped acknowledgements. R SDK remains the status authority.
+struct DJIActionWakeProbe {
+    enum Phase: Equatable { case idle, pairing, approval, wake, finished }
+    struct Step {
+        var writes: [Data] = []
+        var log: String? = nil
+        var finished = false
+    }
+
+    private(set) var phase: Phase = .idle
+    private var buffer = Data()
+
+    mutating func begin() -> Step {
+        guard phase == .idle else { return Step() }
+        phase = .pairing
+        return Step(writes: [command(0, sequence: 0x802B), command(1, sequence: 0x8092)],
+                    log: "DUML session open and pairing requested")
+    }
+
+    mutating func receive(_ data: Data) -> Step {
+        guard phase != .idle, phase != .finished else { return Step() }
+        buffer.append(data)
+        if buffer.count > 4096 { buffer.removeAll(); return Step(log: "DUML receive buffer exceeded limit") }
+        var result = Step()
+        while let start = buffer.firstIndex(of: 0x55) {
+            buffer = Data(buffer[start...])
+            guard buffer.count >= 3 else { break }
+            let length = Int((UInt16(buffer[2]) << 8 | UInt16(buffer[1])) & 0x03FF)
+            guard length >= 13 else { buffer.removeFirst(); buffer = Data(buffer); continue }
+            guard buffer.count >= length else { break }
+            let frame = Data(buffer.prefix(length))
+            buffer = Data(buffer.dropFirst(length))
+            guard DJINanoProtocol.isValidFrame(frame) else { continue }
+            let step = handle(frame)
+            result.writes += step.writes
+            if let log = step.log { result.log = log }
+            if step.finished { result.finished = true; break }
+        }
+        if buffer.firstIndex(of: 0x55) == nil { buffer.removeAll() }
+        return result
+    }
+
+    mutating func finish(_ reason: String) -> Step {
+        guard phase != .finished else { return Step() }
+        phase = .finished
+        buffer.removeAll()
+        return Step(log: reason, finished: true)
+    }
+
+    private func command(_ index: Int, sequence: UInt16) -> Data {
+        let command = DJINanoProtocol.wakeSequence[index]
+        return DJINanoProtocol.frame(sequenceNumber: sequence, destination: command.destination,
+                                    commandSet: command.commandSet, commandID: command.commandID,
+                                    payload: command.payload)
+    }
+
+    private mutating func wake() -> Step {
+        phase = .wake
+        return Step(writes: [command(2, sequence: 0x802B), command(3, sequence: 0x8053)],
+                    log: "DUML pairing accepted; sending wake once")
+    }
+
+    private mutating func handle(_ frame: Data) -> Step {
+        let bytes = Array(frame)
+        let sender = bytes[4], receiver = bytes[5], flags = bytes[8]
+        let sequence = UInt16(bytes[6]) << 8 | UInt16(bytes[7])
+        let set = bytes[9], id = bytes[10]
+        let payload = Data(bytes[11 ..< bytes.count - 2])
+        guard receiver == DJINanoProtocol.appAddress else { return Step() }
+        let response = flags & 0x80 != 0
+        if phase == .pairing, response, sender == DJINanoProtocol.wifiAddress,
+           set == 0x07, id == 0x45, sequence == 0x8092 {
+            guard payload.first == 0 else { return finish("DUML pairing rejected") }
+            switch DJINanoProtocol.pairingStatus(fromSetPairingResponse: payload) {
+            case .alreadyPaired: return wake()
+            case .approvalRequired:
+                phase = .approval
+                return Step(log: "DUML pairing needs on-camera MCAM approval")
+            default: return finish("DUML pairing response unsupported")
+            }
+        }
+        if !response, flags & 0x40 != 0 {
+            if phase == .approval, sender == DJINanoProtocol.wifiAddress, set == 0x07, id == 0x46 {
+                guard payload.first == 1 else { return finish("DUML pairing approval denied") }
+                let ack = acknowledge(frame, payload: payload)
+                var step = wake()
+                step.writes.insert(ack, at: 0)
+                return step
+            }
+            if set == 0x00, id == 0x81 {
+                return Step(writes: [acknowledge(frame, payload: DJINanoProtocol.appDeviceInfo)])
+            }
+        }
+        if phase == .wake, response, sender == DJINanoProtocol.systemAddress,
+           set == 0x53, id == 0x10, sequence == 0x8053 {
+            let hex = payload.map { String(format: "%02X", $0) }.joined(separator: " ")
+            return finish("DUML wake response: \(hex) (not proof of awake)")
+        }
+        return Step()
+    }
+
+    private func acknowledge(_ frame: Data, payload: Data) -> Data {
+        let b = Array(frame)
+        return DJINanoProtocol.frame(sequenceNumber: UInt16(b[6]) << 8 | UInt16(b[7]),
+                                    source: b[5], destination: b[4], flags: 0xC0,
+                                    commandSet: b[9], commandID: b[10], payload: payload)
     }
 }

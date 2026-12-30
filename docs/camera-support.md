@@ -57,7 +57,7 @@ Support and hardware-testing status are listed separately. Camera behavior may v
 - Insta360 GPS Remote recording and photo commands use the same shutter toggle in the camera's current mode. Recording state is inferred from timer packets, and an unknown state does not establish that the camera is stopped or in Video mode. Verify the camera's mode before using group recording. Bluetooth queues retain only the latest unsent command per camera for up to two seconds and discard it if the connection or observed recording state changes. Discarded commands are reported in Diagnostics and are not automatically retried.
 - Pair multiple Insta360 GPS Remote cameras one at a time. iOS does not expose the incoming camera's Bluetooth address. Multicam checks known IDs and camera-reported serials. An unidentified subscriber with several possible targets including a GO Ultra waits for identification. A single possible target can still be assigned provisionally. See [connection and recording limits](camera-control-reliability.md).
 - Insta360 GPS Remote control does not expose camera settings, battery/storage telemetry, highlight markers, preview, or media transfer. Mode changes are not acknowledged by the remote protocol and must be verified on the camera.
-- Wake is not supported on other DJI cameras because their `WKP` manufacturer-data wake advertisement cannot be reproduced through iOS's fixed iBeacon format or ordinary Core Bluetooth advertising.
+- Verified wake is not supported on other DJI cameras because their `WKP` manufacturer-data wake advertisement cannot be reproduced through iOS's fixed iBeacon format or ordinary Core Bluetooth advertising. An experimental diagnostic-only DUML wake attempt for Action 4, 5 Pro and 6 is available for paired cameras. It is not a claim of hardware support.
 - Highlights are recording-only. DJI cameras do not acknowledge highlight commands, so verify markers before relying on them for critical footage.
 - Phone GPS requires location permission and the iPhone app to remain open and connected. Enabling it writes precise location telemetry to recordings; the complete path has been tested on Action 6.
 - Apple Watch commands pass through the paired iPhone; the Watch does not connect directly to cameras.
@@ -71,3 +71,17 @@ GoPro support uses the public Open GoPro BLE API. DJI support uses DJI's R SDK p
 GoPro factory and custom presets are discovered over Bluetooth with camera-provided names and IDs. The menu follows camera-side changes. Cameras that do not provide a preset list retain the basic mode picker. Preset selection requires hardware verification on each model.
 
 Paired GoPros can wake for up to eight hours after sleep. Osmo Nano also supports Bluetooth wake. The Insta360 remote protocol provides a mode-cycle command; valid camera timer packets indicate recording, while missing or stale timers leave status unknown.
+
+
+### Experimental Action DUML wake (hardware validation pending)
+
+The normal R SDK remote wake path needs a manufacturer-data advertisement that iOS cannot transmit. Independent [Mimo-style DUML protocol research](https://github.com/KonradIT/osmosis/blob/main/MEDIA_PROTOCOL.md#connection-ble-control) verifies connectivity on Action 4, 5 Pro and 6, not reliable deep-sleep wake. [Action 5 Pro tests](https://github.com/Padomart/osmo-sync/blob/main/docs/PROTOCOL.md#23-pairing-wake-credentials) reported the Nano wake command as unsupported even though a Mimo session was established.
+
+To test on physical hardware:
+
+1. Pair an Action 4, 5 Pro or 6 normally in Multicam; note its firmware. Verify normal capture works before experimenting. Stop recording and disconnect.
+2. Put the camera into true sleep with the power/Quick Switch button. In Settings → Diagnostics → Experimental DJI Action Wake, tap **Try Wake** on that camera; accept MCAM if the camera prompts. Do not start capture on the camera as part of the wake test.
+3. Check the physical screen or awake state; share diagnostics even if nothing happens. A BLE link, pairing response and DUML wake response are not wake confirmation. The probe waits at most 12 seconds after BLE connection for the DUML exchange, then initiates the standard R SDK handshake (35-second overall connection timeout). If an awake R SDK status follows, verify the normal mode/readback and start/stop on a separate explicit request. If handoff fails, reconnect normally after manually waking the camera. No automatic DUML retry.
+4. Repeat separately for display-off standby and actual sleep, and for each model/firmware. Report the sleep method and whether the camera screen came on independently of the app. A successful normal reconnection on an already-awake camera does not demonstrate sleep wake.
+
+Only the pairing, session setup, and wake DUML frames are used. No DUML capture commands, settings reads/writes, Wi-Fi joining, or automatic wake changes are included. The existing Nano behavior is unchanged.

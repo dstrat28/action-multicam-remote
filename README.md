@@ -32,7 +32,7 @@ See the [full compatibility matrix and hardware-testing status](docs/camera-supp
 ## Limitations
 
 - Insta360 support is experimental and hardware-unverified. SDK builds automatically use official SDK control for compatible models, with no Settings toggle. Ace and GO cameras use the camera's **Insta360 GPS Remote** menu. SDK-free builds retain X5/X6 direct Bluetooth and existing GPS Remote coverage; the four SDK-only models remain unavailable. Verify the camera mode before group recording; recording status may remain unknown.
-- Wake is supported for paired GoPros and Osmo Nano. Insta360 wake remains unverified; other DJI models cannot be woken by this app.
+- Wake is supported for paired GoPros and Osmo Nano. Insta360 wake remains unverified; other DJI models do not have verified wake support. For Action 4, 5 Pro and 6, Settings → Diagnostics includes an explicit experimental DUML wake probe for paired cameras. It leaves normal R SDK camera control unchanged.
 - Phone GPS writes location into recordings and requires permission and the iPhone app to remain open and connected.
 - Apple Watch controls require the paired iPhone.
 - Live preview and media browsing are unavailable.
