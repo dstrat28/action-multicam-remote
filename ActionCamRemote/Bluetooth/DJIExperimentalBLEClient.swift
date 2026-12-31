@@ -1003,6 +1003,12 @@ private extension DJIExperimentalBLEClient {
 
     func applyExperimentalActionWakeStep(_ step: DJIActionWakeProbe.Step, to peripheral: CBPeripheral) {
         guard actionWakeActive else { return }
+        if step.completion == .pairingRejected {
+            // Retire the timer and pending writes before the store closes the link.
+            cancelExperimentalActionWake()
+            onPairingRejected(cameraID, "MCAM pairing declined on the camera. Tap Try Wake to retry.")
+            return
+        }
         // Check pairing before starting the session. Check again at delivery
         // because the link may be blocked while these packets are queued.
         if let largest = step.writes.lazy.map(\.count).max(),
@@ -1011,7 +1017,7 @@ private extension DJIExperimentalBLEClient {
         for packet in step.writes {
             enqueueNanoWrite(packet, label: "experimental Action DUML wake", to: peripheral)
         }
-        if step.finished {
+        if step.completion == .handoff {
             finishExperimentalActionWake(to: peripheral, reason: "DUML exchange ended")
         }
     }

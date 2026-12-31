@@ -347,10 +347,11 @@ private extension Data {
 struct DJIActionWakeProbe {
     enum Phase: Equatable { case idle, pairing, approval, wake, finished }
     enum Channel { case fff4, fff5 }
+    enum Completion { case handoff, pairingRejected }
     struct Step {
         var writes: [Data] = []
         var log: String? = nil
-        var finished = false
+        var completion: Completion?
     }
 
     private(set) var phase: Phase = .idle
@@ -412,20 +413,20 @@ struct DJIActionWakeProbe {
             }
             buffer.removeFirst(length)
             let step = handle(frame, replyPhase: replyPhase)
+            if step.completion != nil { return step }
             result.writes += step.writes
             if let log = step.log { result.log = log }
-            if step.finished { result.finished = true; break }
         }
-        if !result.finished, buffer.first == 0x55 { partialFrames[channel] = (buffer, replyPhase) }
+        if buffer.first == 0x55 { partialFrames[channel] = (buffer, replyPhase) }
         return result
     }
 
-    mutating func finish(_ reason: String) -> Step {
+    mutating func finish(_ reason: String, completion: Completion = .handoff) -> Step {
         guard phase != .finished else { return Step() }
         phase = .finished
         partialFrames.removeAll()
         queuedRequest = nil
-        return Step(log: reason, finished: true)
+        return Step(log: reason, completion: completion)
     }
 
     private func command(_ command: DJINanoProtocol.Command, sequence: UInt16) -> Data {
@@ -453,7 +454,8 @@ struct DJIActionWakeProbe {
         if response, replyPhase != phase { return Step() }
         if phase == .pairing, response, sender == DJINanoProtocol.wifiAddress,
            set == 0x07, id == 0x45, sequence == 0x8092 {
-            guard payload.first == 0 else { return finish("DUML pairing rejected") }
+            guard let result = payload.first else { return finish("DUML pairing response unsupported") }
+            guard result == 0 else { return finish("DUML pairing rejected", completion: .pairingRejected) }
             switch DJINanoProtocol.pairingStatus(fromSetPairingResponse: payload) {
             case .alreadyPaired: return wake()
             case .approvalRequired:
@@ -464,7 +466,9 @@ struct DJIActionWakeProbe {
         }
         if !response, flags & 0x40 != 0 {
             if phase == .approval, sender == DJINanoProtocol.wifiAddress, set == 0x07, id == 0x46 {
-                guard payload.first == 1 else { return finish("DUML pairing approval denied") }
+                guard payload.first == 1 else {
+                    return finish("DUML pairing approval denied", completion: .pairingRejected)
+                }
                 let ack = acknowledge(frame, payload: payload)
                 var step = wake()
                 step.writes.insert(ack, at: 0)

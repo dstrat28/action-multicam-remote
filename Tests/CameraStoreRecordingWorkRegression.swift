@@ -94,7 +94,8 @@ enum CameraStoreRecordingWorkRegression {
         await checkNewerInsta360IdentitySurvivesWeakScan()
         await checkWatchCameraReconnect()
         await checkWatchReconnectWithSavedPeripherals()
-        await checkExperimentalWakeDiscoveryFailure()
+        await checkExperimentalWakeFailure(.discovery)
+        await checkExperimentalWakeFailure(.declined)
         await checkWatchReconnectAfterDJISleep()
         await checkWatchRescanAfterConnectionFailure()
         await checkWatchRescanAfterSleepingGoPro()
@@ -439,11 +440,14 @@ enum CameraStoreRecordingWorkRegression {
         precondition(central.connectCount == 2, "Try Wake must not replace a passive probe")
     }
 
-    private static func checkExperimentalWakeDiscoveryFailure() async {
+    private enum WakeFailure { case discovery, declined }
+
+    private static func checkExperimentalWakeFailure(_ failure: WakeFailure) async {
         let scanner = BLECameraScanner()
         let store = CameraStore(scanner: scanner, demoMode: true)
         store.isDemoMode = false
         let peripheral = CBPeripheral()
+        peripheral.maximumLength = 128
         peripheral.state = .disconnected
         let camera = DiscoveredCamera(id: peripheral.identifier, name: "Osmo Action 6", brand: .dji,
             model: .djiOsmoAction6, rssi: -50, capabilities: [.record, .status], connectionState: .disconnected,
@@ -467,6 +471,34 @@ enum CameraStoreRecordingWorkRegression {
         client.peripheral(peripheral, didDiscoverServices: nil)
         client.peripheral(peripheral, didDiscoverCharacteristicsFor: control, error: nil)
         precondition(peripheral.writes.map(\.data) == [Data([1, 0])])
+        if failure == .declined {
+            client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+            await waitUntil("Try Wake must request MCAM approval") { peripheral.writes.count == 3 }
+            func receive(_ packet: Data) {
+                notify.value = packet
+                client.peripheral(peripheral, didUpdateValueFor: notify, error: nil)
+            }
+            receive(DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 7, destination: 2,
+                flags: 0xC0, commandSet: 7, commandID: 0x45, payload: Data([0, 2])))
+            receive(DJINanoProtocol.frame(sequenceNumber: 0x6666, source: 7, destination: 2,
+                flags: 0x40, commandSet: 7, commandID: 0x46, payload: Data([0])))
+            await waitUntil("Declining MCAM must end Try Wake and close the link") {
+                central.disconnectCount == 1 && store.cameras[0].connectionState == .disconnected
+            }
+            precondition(peripheral.writes.count == 3, "Decline must send neither wake nor an R SDK handshake")
+            precondition(store.cameraDiagnosticDetail(for: camera)?.contains("declined") == true)
+            precondition(store.cameras[0].isPaired && !store.cameras[0].isSelected)
+            peripheral.state = .disconnected
+            scanner.centralManager(central, didDisconnectPeripheral: peripheral, error: nil)
+            await Task.yield()
+            store.cameras[0].lastConnectableSeen = Date()
+            store.resumeCameraConnections()
+            precondition(central.connectCount == 1, "A rejected pairing must stay paused across foregrounding")
+            store.tryExperimentalDJIActionWake(camera)
+            precondition(central.connectCount == 2, "An explicit retry must still work")
+            store.disconnect(store.cameras[0])
+            return
+        }
         client.peripheral(peripheral, didDiscoverCharacteristicsFor: other, error: NSError(domain: "test", code: 1))
         // A queued FFF4 reply can arrive before the store processes the failure.
         client.peripheral(peripheral, didWriteValueFor: notify, error: nil)

@@ -77,10 +77,11 @@ enum DJINanoProtocolRegression {
                                              commandSet: 0x53, commandID: 0x10,
                                              payload: Data([0xE0]))
         probe.didWrite(wake.writes[0])
-        precondition(!probe.receive(wakeReply).finished, "Keepalive does not authorize a wake reply")
+        precondition(probe.receive(wakeReply).completion == nil, "Keepalive does not authorize a wake reply")
         probe.didWrite(wake.writes[1])
         let completed = probe.receive(wakeReply)
-        precondition(completed.finished && probe.phase == .finished)
+        precondition(completed.completion == .handoff && probe.phase == .finished,
+                     "Unsupported wake still permits the usual R SDK connection")
         precondition(completed.log?.contains("E0") == true)
         precondition(probe.receive(wakeReply).writes.isEmpty)
         precondition(probe.begin(pairingIdentifier: identifier).writes.isEmpty)
@@ -98,7 +99,7 @@ enum DJINanoProtocolRegression {
         let approvedStep = approvalProbe.receive(approved)
         precondition(approvedStep.writes.count == 3 && approvalProbe.phase == .wake)
         precondition(approvedStep.writes[0][8] == 0xC0 && approvedStep.writes[0][10] == 0x46)
-        precondition(approvalProbe.finish("timeout").finished)
+        precondition(approvalProbe.finish("timeout").completion == .handoff)
         precondition(approvalProbe.receive(approved).writes.isEmpty)
         var denied = DJIActionWakeProbe()
         let deniedStart = denied.begin(pairingIdentifier: identifier)
@@ -106,7 +107,7 @@ enum DJINanoProtocolRegression {
         let deniedReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
                                                destination: 0x02, flags: 0xC0,
                                                commandSet: 0x07, commandID: 0x45, payload: Data([1, 1]))
-        precondition(denied.receive(deniedReply).finished && denied.phase == .finished)
+        precondition(denied.receive(deniedReply).completion == .pairingRejected && denied.phase == .finished)
 
         var status = Data(repeating: 0, count: 60)
         status[57] = 0x28
