@@ -68,6 +68,7 @@ final class DJIExperimentalBLEClient: NSObject, BLECameraDeviceClient {
     }
     private var actionWakeProbe = DJIActionWakeProbe()
     private var actionWakeDeadline: Timer?
+    private var postVerificationByteCount = 0
     private var hasSentNanoConfigSubscriptions = false
     private var nextNanoConfigSubscriptionID: UInt32 = 0xCBD6
     private var nanoCaptureSettingUpdates: [String: DJINanoProtocol.CaptureSettingUpdate] = [:]
@@ -218,6 +219,7 @@ final class DJIExperimentalBLEClient: NSObject, BLECameraDeviceClient {
         rSDKWriteCharacteristic = nil
         rSDKNotifyCharacteristic = nil
         rSDKReceiveBuffer.removeAll(keepingCapacity: true)
+        postVerificationByteCount = 0
         hasSentRSDKConnectionRequest = false
         hasCompletedRSDKHandshake = false
         hasCompletedLegacyDumlHandshake = false
@@ -711,6 +713,7 @@ private extension DJIExperimentalBLEClient {
             }
 
             let write = self.pendingNanoWrites.removeFirst()
+            guard self.validateWakeWrite(write.packet.count, on: peripheral, type: .withoutResponse, label: "DUML") else { return }
             peripheral.writeValue(write.packet, for: characteristic, type: .withoutResponse)
             if self.actionWakeActive { self.actionWakeProbe.didWrite(write.packet) }
             self.lastNanoWriteDate = Date()
@@ -976,12 +979,34 @@ private extension DJIExperimentalBLEClient {
             finishExperimentalActionWake(to: peripheral, reason: "FFF4 does not support session initialization")
             return
         }
+        let initialization = Data([0x01, 0x00])
+        guard validateWakeWrite(initialization.count, on: peripheral, type: .withResponse, label: "FFF4 initialization") else { return }
+        let limit = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        onLog("\(cameraName): experimental Action wake FFF5 write limit is \(limit) bytes.")
         actionWakeStage = .initializing
-        peripheral.writeValue(Data([0x01, 0x00]), for: notify, type: .withResponse)
+        peripheral.writeValue(initialization, for: notify, type: .withResponse)
+    }
+
+    // The camera's handling of split writes is unverified. Fail setup without
+    // sending a partial command or treating it as a camera timeout.
+    func validateWakeWrite(_ bytes: Int, on peripheral: CBPeripheral, type: CBCharacteristicWriteType, label: String) -> Bool {
+        guard requestsExperimentalActionWake, !hasReportedRSDKReady else { return true }
+        guard actionWakeStage != .cancelled else { return false }
+        let limit = peripheral.maximumWriteValueLength(for: type)
+        if bytes <= limit { return true }
+        let reason = "Action wake stopped. \(label) requires \(bytes) bytes but the Bluetooth write limit is \(limit) bytes."
+        cancelExperimentalActionWake()
+        pendingRSDKWrites.removeAll()
+        onStatus(cameraID, .failed(reason), reason)
+        return false
     }
 
     func applyExperimentalActionWakeStep(_ step: DJIActionWakeProbe.Step, to peripheral: CBPeripheral) {
         guard actionWakeActive else { return }
+        // Check pairing before starting the session. Check again at delivery
+        // because the link may be blocked while these packets are queued.
+        if let largest = step.writes.lazy.map(\.count).max(),
+           !validateWakeWrite(largest, on: peripheral, type: .withoutResponse, label: "DUML") { return }
         if let log = step.log { onLog("\(cameraName): experimental Action wake: \(log).") }
         for packet in step.writes {
             enqueueNanoWrite(packet, label: "experimental Action DUML wake", to: peripheral)
@@ -1161,6 +1186,7 @@ private extension DJIExperimentalBLEClient {
         let writeType: CBCharacteristicWriteType = characteristic.properties.contains(.writeWithoutResponse)
             ? .withoutResponse
             : .withResponse
+        guard validateWakeWrite(packet.count, on: peripheral, type: writeType, label: label) else { return .skipped }
         if writeType == .withoutResponse, !peripheral.canSendWriteWithoutResponse {
             if coalescesPendingWrites {
                 pendingRSDKWrites.removeAll { $0.label == label }
@@ -1193,6 +1219,7 @@ private extension DJIExperimentalBLEClient {
 
         while peripheral.canSendWriteWithoutResponse, !pendingRSDKWrites.isEmpty {
             let write = pendingRSDKWrites.removeFirst()
+            guard validateWakeWrite(write.packet.count, on: peripheral, type: .withoutResponse, label: write.label) else { return }
             if let sequence = trackedRSDKSequence(write.packet) {
                 guard commandTracker.canSend(sequence: sequence, at: ProcessInfo.processInfo.systemUptime) else { continue }
                 commandTracker.didSend(sequence: sequence, at: ProcessInfo.processInfo.systemUptime)
@@ -1215,9 +1242,6 @@ private extension DJIExperimentalBLEClient {
             }
             if requestsExperimentalActionWake, !hasCompletedRSDKHandshake,
                write.label == Self.rSDKConnectionResponseLabel {
-                // Complete frames were already drained. A partial report that
-                // started while verification was blocked cannot confirm wake.
-                rSDKReceiveBuffer.removeAll(keepingCapacity: true)
                 completeRSDKHandshake(to: peripheral)
             }
         }
@@ -1241,13 +1265,20 @@ private extension DJIExperimentalBLEClient {
             return false
         }
 
+        // A verification request and the next status can share a notification.
+        // Count only the suffix received after the response reached CoreBluetooth,
+        // even when the first status spans multiple notifications.
+        if actionWakeStage == .handedOff, hasCompletedRSDKHandshake {
+            postVerificationByteCount += value.count
+        }
         rSDKReceiveBuffer.append(value)
         drainRSDKReceiveBuffer()
+        postVerificationByteCount = min(postVerificationByteCount, rSDKReceiveBuffer.count)
         return true
     }
 
     func drainRSDKReceiveBuffer() {
-        while !rSDKReceiveBuffer.isEmpty {
+        while actionWakeStage != .cancelled, !rSDKReceiveBuffer.isEmpty {
             if rSDKReceiveBuffer.first != DJIRSDKPacket.startOfFrame {
                 guard let startIndex = rSDKReceiveBuffer.firstIndex(of: DJIRSDKPacket.startOfFrame) else {
                     onLog("\(cameraName): discarded \(rSDKReceiveBuffer.count) non-R SDK notification bytes.")
@@ -1291,6 +1322,7 @@ private extension DJIExperimentalBLEClient {
                 return
             }
 
+            let beganAfterVerification = rSDKReceiveBuffer.count <= postVerificationByteCount
             let frameData = Data(rSDKReceiveBuffer.prefix(declaredLength))
             rSDKReceiveBuffer.removeFirst(declaredLength)
             lastRSDKBufferedFrameLogLabel = nil
@@ -1300,7 +1332,7 @@ private extension DJIExperimentalBLEClient {
                 continue
             }
 
-            handleRSDKFrame(frame)
+            handleRSDKFrame(frame, beganAfterVerification: beganAfterVerification)
         }
     }
 
@@ -1335,7 +1367,7 @@ private extension DJIExperimentalBLEClient {
         return frames
     }
 
-    func handleRSDKFrame(_ frame: DJIRSDKIncomingFrame) {
+    func handleRSDKFrame(_ frame: DJIRSDKIncomingFrame, beganAfterVerification: Bool) {
         onProtocolActivity(cameraID)
         expireRSDKCommands()
         if frame.isResponse, frame.cmdSet == 0x1D, let code = frame.payload.first,
@@ -1386,6 +1418,10 @@ private extension DJIExperimentalBLEClient {
             }
 
         case (0x1D, 0x02, false):
+            if requestsExperimentalActionWake, !beganAfterVerification {
+                onLog("\(cameraName): ignoring R SDK status received before the post-wake handshake.")
+                return
+            }
             applyRSDKStatusPush(frame.payload)
 
         case (0x1D, 0x06, false):
@@ -1477,10 +1513,6 @@ private extension DJIExperimentalBLEClient {
         logRSDKStatusPayloadChange(payload)
 #endif
 
-        if requestsExperimentalActionWake, !hasCompletedRSDKHandshake {
-            onLog("\(cameraName): ignoring R SDK status received before the post-wake handshake.")
-            return
-        }
         guard let status = DJIRSDKStatusPush(payload: payload) else {
             onLog("\(cameraName): DJI R SDK status push could not be parsed: \(payload.hexString)")
             return

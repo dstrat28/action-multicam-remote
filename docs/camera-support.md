@@ -78,6 +78,8 @@ The normal R SDK remote wake path needs a manufacturer-data advertisement that i
 
 The probe uses a pairing identifier unique to this installation. It waits 200 ms after FFF4 initialization before sending DUML session setup, pairing and wake commands on FFF5. It never retries DUML automatically or uses DUML for capture, settings or Wi-Fi. After a reply or 12 seconds on the BLE link, it switches to the R SDK on that link. The overall connection deadline is 35 seconds from the tap. A failed FFF4 write skips DUML. Discovery failure closes the connection.
 
+During setup, Multicam checks the Bluetooth write limit before sending each packet. If a packet is too large, the attempt stops and Diagnostics shows the required and available byte counts. Pairing requires 51 bytes in one write. Controls stay disabled until an awake status starts arriving after Multicam sends the R SDK verification response.
+
 ### Physical camera test
 
 1. Note the camera model, firmware and iOS version. Pair normally in Multicam, verify recording works, stop recording and disconnect.

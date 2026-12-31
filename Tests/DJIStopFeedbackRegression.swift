@@ -113,10 +113,13 @@ enum DJIStopFeedbackRegression {
         print("DJI checks passed: Action wake, R SDK verification backlog, Nano Stop confirmation, and pairing rejection.")
     }
 
-    private enum WakeScenario: CaseIterable { case normal, blockedWrites, interleavedNotifications }
+    private enum WakeScenario: CaseIterable {
+        case normal, blockedWrites, interleavedNotifications, coalescedStatus, splitStatus
+    }
 
     private static func checkExperimentalActionWakeHandoff(_ scenario: WakeScenario) async {
         let peripheral = CBPeripheral()
+        peripheral.maximumLength = scenario == .normal ? 51 : 128
         let notify = CBCharacteristic(uuid: CBUUID(string: "FFF4"), properties: [.notify, .write])
         let writer = CBCharacteristic(uuid: CBUUID(string: "FFF5"), properties: [.notify, .writeWithoutResponse])
         let unrelated = CBCharacteristic(uuid: CBUUID(string: "FFF6"), properties: [.notify])
@@ -195,16 +198,7 @@ enum DJIStopFeedbackRegression {
             aa 33 00 02 00 00 00 00 01 00 98 2f 00 19 55 ff 00 00 00 00 00 00 00 00 00 00
             00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 a0 79 a5 fa
             """
-        if scenario == .blockedWrites { peripheral.canSendWriteWithoutResponse = false }
         let verify = Data(verification.split(whereSeparator: \.isWhitespace).map { UInt8($0, radix: 16)! })
-        if scenario == .interleavedNotifications {
-            receive(verify.prefix(19))
-            receive(wakeReply) // A late DUML duplicate must not corrupt R SDK reassembly.
-            receive(verify.dropFirst(19))
-        } else {
-            receive(verify)
-        }
-        precondition(client.send(.startRecording).status == .skipped, "Handshake alone is not awake status")
         func checksum<T: FixedWidthInteger>(_ packet: Data, polynomial: T) -> T {
             var value: T = 0x3AA3
             for byte in packet {
@@ -222,7 +216,22 @@ enum DJIStopFeedbackRegression {
         frame.append(payload)
         let crc = checksum(frame, polynomial: UInt32(0xEDB88320))
         frame.append(contentsOf: withUnsafeBytes(of: crc, Array.init))
-        if scenario == .blockedWrites {
+        switch scenario {
+        case .normal:
+            receive(verify)
+        case .interleavedNotifications:
+            receive(verify.prefix(19))
+            receive(wakeReply) // A late DUML duplicate must not corrupt R SDK reassembly.
+            receive(verify.dropFirst(19))
+        case .coalescedStatus:
+            receive(verify + frame)
+        case .splitStatus:
+            receive(verify + frame.prefix(20))
+            // One notification ends the stale report and starts a fresh one.
+            receive(frame.dropFirst(20) + frame.prefix(8))
+        case .blockedWrites:
+            peripheral.canSendWriteWithoutResponse = false
+            receive(verify)
             receive(frame)
             precondition(!states.contains(.connected), "Queued verification cannot authorize an awake report")
             precondition(client.send(.startRecording).status == .skipped)
@@ -230,10 +239,11 @@ enum DJIStopFeedbackRegression {
             resumeWrites()
             receive(frame.dropFirst(20))
             precondition(peripheral.writes.dropFirst(handoffIndex).map { $0.data[13] } == [0x19, 0x19, 0x05])
-            precondition(!states.contains(.connected), "An awake report begun before verification is stale")
-            precondition(client.send(.startRecording).status == .skipped, "Require a fresh status after verification")
         }
-        receive(frame)
+        precondition(!states.contains(.connected), "An awake report begun before verification is stale in \(scenario)")
+        precondition(client.send(.startRecording).status == .skipped, "Require a fresh status after verification")
+        if scenario != .splitStatus { receive(frame.prefix(8)) }
+        receive(frame.dropFirst(8))
         precondition(states.last == .connected)
         let otherService = CBService(uuid: CBUUID(string: "180F"), characteristics: [])
         client.peripheral(peripheral, didDiscoverCharacteristicsFor: otherService, error: nil)
@@ -245,26 +255,43 @@ enum DJIStopFeedbackRegression {
         precondition(peripheral.writes.last?.data.first == 0xAA && peripheral.writes.last?.data[13] == 0x03)
         precondition(peripheral.writes.dropFirst(handoffIndex).allSatisfy { $0.data.first == 0xAA },
                      "All writes after wake must use R SDK only")
+        precondition(peripheral.writes.allSatisfy { $0.data.count <= peripheral.maximumLength })
         client.didDisconnect(error: nil)
     }
 
     private static func checkExperimentalWakeSetupFailures() async {
-        enum Scenario: CaseIterable { case unsupported, writeFailure, cancelWhileSettling, cancelWhileBlocked }
+        enum Scenario: CaseIterable {
+            case unsupported, writeFailure, cancelWhileSettling, cancelWhileBlocked, shortPairing, shortHandoff
+            case limitChangedWhileQueued
+        }
         for scenario in Scenario.allCases {
             let peripheral = CBPeripheral()
+            peripheral.maximumLength = scenario == .shortPairing || scenario == .shortHandoff ? 20 : 128
             let notify = CBCharacteristic(uuid: DJIRSDKBLEUUID.notifyCharacteristic,
-                properties: scenario == .unsupported ? [.notify] : [.notify, .write])
+                properties: [.unsupported, .shortHandoff, .limitChangedWhileQueued].contains(scenario)
+                    ? [.notify] : [.notify, .write])
             let writer = CBCharacteristic(uuid: DJIRSDKBLEUUID.writeCharacteristic, properties: [.notify, .writeWithoutResponse])
             let service = CBService(uuid: DJIRSDKBLEUUID.service, characteristics: [notify, writer])
+            var failures: [String] = []
             let client = DJIExperimentalBLEClient(cameraID: UUID(), cameraName: "Osmo Action 5 Pro",
-                cameraModel: .djiOsmoAction5Pro, peripheral: peripheral, onStatus: { _, _, _ in },
+                cameraModel: .djiOsmoAction5Pro, peripheral: peripheral, onStatus: { _, state, _ in
+                    if case let .failed(message) = state { failures.append(message) }
+                },
                 onCameraStatus: { _, _ in }, onProtocolActivity: { _ in }, onNanoPairingStatus: { _, _ in },
                 hasConfirmedAwakeNanoAdvertisement: false, onLog: { _ in }, experimentalActionWake: true,
                 onPairingRejected: { _, _ in preconditionFailure("Unexpected rejection") })
+            if scenario == .limitChangedWhileQueued { peripheral.canSendWriteWithoutResponse = false }
             client.didConnect()
             client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
             switch scenario {
-            case .unsupported: break
+            case .unsupported, .shortHandoff: break
+            case .limitChangedWhileQueued:
+                precondition(failures.isEmpty && peripheral.writes.isEmpty)
+                peripheral.maximumLength = 20
+                peripheral.canSendWriteWithoutResponse = true
+                client.peripheralIsReady(toSendWriteWithoutResponse: peripheral)
+            case .shortPairing:
+                client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
             case .writeFailure:
                 client.peripheral(peripheral, didWriteValueFor: notify, error: NSError(domain: "test", code: 1))
             case .cancelWhileSettling, .cancelWhileBlocked:
@@ -284,6 +311,11 @@ enum DJIStopFeedbackRegression {
                 precondition(writes.count == 1 && writes[0].data.first == 0xAA, "Skip DUML and return to R SDK")
             case .cancelWhileSettling, .cancelWhileBlocked:
                 precondition(writes.isEmpty, "Cancellation must discard pending work without handoff")
+            case .shortPairing, .shortHandoff, .limitChangedWhileQueued:
+                client.peripheralIsReady(toSendWriteWithoutResponse: peripheral)
+                precondition(peripheral.writes.allSatisfy { $0.characteristic !== writer },
+                             "An undersized link must not start a partial exchange")
+                precondition(failures.count == 1 && failures[0].contains("20") && failures[0].contains("51"))
             }
             precondition(client.send(.startRecording).status == .skipped)
             client.didDisconnect(error: nil)
