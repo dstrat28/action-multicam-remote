@@ -7,6 +7,7 @@ enum DJIStopFeedbackRegression {
     static func main() async {
         checkRSDKRecordingAfterVerificationBurst()
         await checkExperimentalActionWakeHandoff()
+        await checkExperimentalWakeSetupFailures()
         let peripheral = CBPeripheral()
         let characteristic = CBCharacteristic(uuid: CBUUID(string: "FFF1"), properties: [.writeWithoutResponse, .notify])
         let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [characteristic])
@@ -107,7 +108,7 @@ enum DJIStopFeedbackRegression {
         client.didDisconnect(error: nil)
         await checkNanoPolling()
         await checkPairingRejection()
-        print("DJI checks passed: R SDK verification backlog, Nano Stop confirmation, and pairing rejection.")
+        print("DJI checks passed: Action wake, R SDK verification backlog, Nano Stop confirmation, and pairing rejection.")
     }
 
     private static func checkExperimentalActionWakeHandoff() async {
@@ -116,31 +117,45 @@ enum DJIStopFeedbackRegression {
         let writer = CBCharacteristic(uuid: CBUUID(string: "FFF5"), properties: [.notify, .writeWithoutResponse])
         let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [notify, writer])
         var states: [CameraConnectionState] = []
+        var logs: [String] = []
+        var firstWrite: ContinuousClock.Instant?
         let client = DJIExperimentalBLEClient(cameraID: UUID(), cameraName: "Osmo Action 6",
             cameraModel: .djiOsmoAction6, peripheral: peripheral,
             onStatus: { _, state, _ in states.append(state) },
             onCameraStatus: { _, _ in }, onProtocolActivity: { _ in }, onNanoPairingStatus: { _, _ in },
-            hasConfirmedAwakeNanoAdvertisement: false, onLog: { _ in },
+            hasConfirmedAwakeNanoAdvertisement: false, onLog: { message in
+                logs.append(message)
+                if firstWrite == nil, peripheral.writes.last?.characteristic === writer { firstWrite = .now }
+            },
             experimentalActionWake: true,
             onPairingRejected: { _, _ in preconditionFailure("Unexpected rejection") })
         func receive(_ packet: Data) {
             notify.value = packet
             client.peripheral(peripheral, didUpdateValueFor: notify, error: nil)
         }
-        func waitForPacedWrites() async {
-            try? await Task.sleep(for: .milliseconds(400))
+        func waitForPacedWrites(_ count: Int) async {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while peripheral.writes.count < count, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(peripheral.writes.count == count)
         }
         client.didConnect()
         client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
         precondition(peripheral.writes.count == 1 && peripheral.writes[0].data == Data([1, 0]))
+        let initialized = ContinuousClock.now
         client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
-        await waitForPacedWrites()
-        precondition(peripheral.writes.count == 3)
+        client.peripheral(peripheral, didUpdateNotificationStateFor: writer, error: nil)
+        await waitForPacedWrites(3)
+        precondition(initialized.duration(to: firstWrite!) >= .milliseconds(200))
         precondition(peripheral.writes.dropFirst().allSatisfy { $0.data.first == 0x55 })
+        let identifier = peripheral.writes[2].data[12..<44].map { String(format: "%02X", $0) }.joined(separator: " ")
+        precondition(logs.contains { $0.contains("SetPairingPIN (redacted)") })
+        precondition(!logs.contains { $0.contains(identifier) })
         precondition(client.send(.startRecording).status == .skipped)
         receive(DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07, destination: 0x02,
                                      flags: 0xC0, commandSet: 0x07, commandID: 0x45, payload: Data([0, 1])))
-        await waitForPacedWrites()
+        await waitForPacedWrites(5)
         precondition(peripheral.writes.count == 5 && peripheral.writes.last?.data[9] == 0x53)
         receive(DJINanoProtocol.frame(sequenceNumber: 0x8053, source: 0x1C, destination: 0x02,
                                      flags: 0x80, commandSet: 0x53, commandID: 0x10, payload: Data([1, 0, 0, 0])))
@@ -177,6 +192,48 @@ enum DJIStopFeedbackRegression {
         precondition(peripheral.writes.dropFirst(5).allSatisfy { $0.data.first == 0xAA },
                      "All writes after wake must use R SDK only")
         client.didDisconnect(error: nil)
+    }
+
+    private static func checkExperimentalWakeSetupFailures() async {
+        enum Scenario: CaseIterable { case unsupported, writeFailure, cancelWhileSettling, cancelWhileBlocked }
+        for scenario in Scenario.allCases {
+            let peripheral = CBPeripheral()
+            let notify = CBCharacteristic(uuid: DJIRSDKBLEUUID.notifyCharacteristic,
+                properties: scenario == .unsupported ? [.notify] : [.notify, .write])
+            let writer = CBCharacteristic(uuid: DJIRSDKBLEUUID.writeCharacteristic, properties: [.notify, .writeWithoutResponse])
+            let service = CBService(uuid: DJIRSDKBLEUUID.service, characteristics: [notify, writer])
+            let client = DJIExperimentalBLEClient(cameraID: UUID(), cameraName: "Osmo Action 5 Pro",
+                cameraModel: .djiOsmoAction5Pro, peripheral: peripheral, onStatus: { _, _, _ in },
+                onCameraStatus: { _, _ in }, onProtocolActivity: { _ in }, onNanoPairingStatus: { _, _ in },
+                hasConfirmedAwakeNanoAdvertisement: false, onLog: { _ in }, experimentalActionWake: true,
+                onPairingRejected: { _, _ in preconditionFailure("Unexpected rejection") })
+            client.didConnect()
+            client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
+            switch scenario {
+            case .unsupported: break
+            case .writeFailure:
+                client.peripheral(peripheral, didWriteValueFor: notify, error: NSError(domain: "test", code: 1))
+            case .cancelWhileSettling, .cancelWhileBlocked:
+                peripheral.canSendWriteWithoutResponse = false
+                client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+                if scenario == .cancelWhileBlocked { try? await Task.sleep(for: .milliseconds(300)) }
+                client.cancelExperimentalActionWake()
+                peripheral.canSendWriteWithoutResponse = true
+                client.peripheralIsReady(toSendWriteWithoutResponse: peripheral)
+            }
+            // A late setup callback must never restart the experiment.
+            client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+            try? await Task.sleep(for: .milliseconds(300))
+            let writes = peripheral.writes.filter { $0.characteristic === writer }
+            switch scenario {
+            case .unsupported, .writeFailure:
+                precondition(writes.count == 1 && writes[0].data.first == 0xAA, "Skip DUML and return to R SDK")
+            case .cancelWhileSettling, .cancelWhileBlocked:
+                precondition(writes.isEmpty, "Cancellation must discard pending work without handoff")
+            }
+            precondition(client.send(.startRecording).status == .skipped)
+            client.didDisconnect(error: nil)
+        }
     }
 
     private static func checkRSDKRecordingAfterVerificationBurst() {

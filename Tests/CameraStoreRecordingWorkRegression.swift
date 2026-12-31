@@ -94,6 +94,7 @@ enum CameraStoreRecordingWorkRegression {
         await checkNewerInsta360IdentitySurvivesWeakScan()
         await checkWatchCameraReconnect()
         await checkWatchReconnectWithSavedPeripherals()
+        await checkExperimentalWakeDiscoveryFailure()
         await checkWatchReconnectAfterDJISleep()
         await checkWatchRescanAfterConnectionFailure()
         await checkWatchRescanAfterSleepingGoPro()
@@ -432,6 +433,50 @@ enum CameraStoreRecordingWorkRegression {
         precondition(store.cameras.allSatisfy { $0.connectionState == .disconnected },
             "A BLE connection attempt must stay invisible until the camera protocol confirms readiness")
         precondition(store.commandResults.isEmpty, "Refreshing from the Watch must not issue a recording command")
+        let action = store.cameras.first { $0.model == .djiOsmoAction6 }!
+        precondition(store.actionWakeUnavailableReason(for: action) != nil)
+        store.tryExperimentalDJIActionWake(action)
+        precondition(central.connectCount == 2, "Try Wake must not replace a passive probe")
+    }
+
+    private static func checkExperimentalWakeDiscoveryFailure() async {
+        let scanner = BLECameraScanner()
+        let store = CameraStore(scanner: scanner, demoMode: true)
+        store.isDemoMode = false
+        let peripheral = CBPeripheral()
+        peripheral.state = .disconnected
+        let camera = DiscoveredCamera(id: peripheral.identifier, name: "Osmo Action 6", brand: .dji,
+            model: .djiOsmoAction6, rssi: -50, capabilities: [.record, .status], connectionState: .disconnected,
+            recordingState: .unknown, isPaired: true, isSelected: false, lastSeen: .distantPast)
+        store.cameras = [camera]
+        store.startScanning()
+        let central = CBCentralManager.instances.last!
+        central.rememberedPeripherals = [peripheral]
+        store.tryExperimentalDJIActionWake(camera)
+        store.tryExperimentalDJIActionWake(camera)
+        precondition(central.connectCount == 1 && store.isTryingExperimentalActionWake(store.cameras[0]))
+
+        let notify = CBCharacteristic(uuid: DJIRSDKBLEUUID.notifyCharacteristic, properties: [.notify, .write])
+        let writer = CBCharacteristic(uuid: DJIRSDKBLEUUID.writeCharacteristic, properties: [.notify, .writeWithoutResponse])
+        let control = CBService(uuid: DJIRSDKBLEUUID.service, characteristics: [notify, writer])
+        let other = CBService(uuid: CBUUID(string: "180F"), characteristics: [])
+        peripheral.services = [control, other]
+        peripheral.state = .connected
+        scanner.centralManager(central, didConnect: peripheral)
+        let client = peripheral.delegate as! DJIExperimentalBLEClient
+        client.peripheral(peripheral, didDiscoverServices: nil)
+        client.peripheral(peripheral, didDiscoverCharacteristicsFor: control, error: nil)
+        precondition(peripheral.writes.map(\.data) == [Data([1, 0])])
+        client.peripheral(peripheral, didDiscoverCharacteristicsFor: other, error: NSError(domain: "test", code: 1))
+        // A queued FFF4 reply can arrive before the store processes the failure.
+        client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+        await waitUntil("Discovery failure must close the link and end progress") {
+            central.disconnectCount == 1 && store.cameras[0].connectionState == .disconnected
+        }
+        client.peripheral(peripheral, didUpdateNotificationStateFor: notify, error: nil)
+        try? await Task.sleep(for: .milliseconds(350))
+        precondition(peripheral.writes.count == 1, "A failed attempt must send neither DUML nor an R SDK handshake")
+        precondition(!store.isTryingExperimentalActionWake(store.cameras[0]))
     }
 
     private static func checkWatchReconnectAfterDJISleep() async {

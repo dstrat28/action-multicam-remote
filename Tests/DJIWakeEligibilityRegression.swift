@@ -29,6 +29,14 @@ enum DJIWakeEligibilityRegression {
 
         let disconnectedAction5 = makeCamera(model: .djiOsmoAction5Pro, state: .disconnected)
         precondition(disconnectedAction5.canTryExperimentalDJIActionWake)
+        var busy = disconnectedAction5
+        for state in [CameraRecordingState.starting, .recording] {
+            busy.recordingState = state
+            precondition(!busy.canTryExperimentalDJIActionWake)
+        }
+        for model in [CameraModel.djiOsmoNano, .djiOsmo360, .djiRSDKCamera, .djiOsmoAction3, .djiOsmoPocket3] {
+            precondition(!makeCamera(model: model, state: .disconnected).canTryExperimentalDJIActionWake)
+        }
         var unpairedAction5 = disconnectedAction5
         unpairedAction5.isPaired = false
         precondition(!unpairedAction5.canTryExperimentalDJIActionWake)

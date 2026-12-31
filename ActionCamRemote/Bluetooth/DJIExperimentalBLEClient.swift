@@ -50,10 +50,19 @@ final class DJIExperimentalBLEClient: NSObject, BLECameraDeviceClient {
     private var isNanoWriteScheduled = false
     private var lastNanoWriteDate = Date.distantPast
     private var hasStartedNanoSession = false
-    private let requestsExperimentalActionWake: Bool
+    // Transport setup and cancellation are independent of DUML packet parsing.
+    private enum ActionWakeStage {
+        case disabled, requested, discovering, initializing, settling, exchanging, handedOff, cancelled
+    }
+    private var actionWakeStage: ActionWakeStage
+    var requestsExperimentalActionWake: Bool { actionWakeStage != .disabled }
+    private var actionWakeActive: Bool {
+        switch actionWakeStage {
+        case .discovering, .initializing, .settling, .exchanging: true
+        case .disabled, .requested, .handedOff, .cancelled: false
+        }
+    }
     private var actionWakeProbe = DJIActionWakeProbe()
-    private var actionWakeActive = false
-    private var actionWakeInitializingNotify = false
     private var actionWakeDeadline: Timer?
     private var hasSentNanoConfigSubscriptions = false
     private var nextNanoConfigSubscriptionID: UInt32 = 0xCBD6
@@ -141,9 +150,9 @@ final class DJIExperimentalBLEClient: NSObject, BLECameraDeviceClient {
         self.hasConfirmedAwakeNanoAdvertisement = hasConfirmedAwakeNanoAdvertisement
         self.onLog = onLog
         self.isInitialPairing = isInitialPairing
-        self.requestsExperimentalActionWake = experimentalActionWake
-            && [.djiOsmoAction4, .djiOsmoAction5Pro, .djiOsmoAction6].contains(cameraModel)
-        self.requiresAwakeRSDKStatus = requiresAwakeRSDKStatus || self.requestsExperimentalActionWake
+        let tryWake = experimentalActionWake && cameraModel.supportsExperimentalDJIActionWake
+        self.actionWakeStage = tryWake ? .requested : .disabled
+        self.requiresAwakeRSDKStatus = requiresAwakeRSDKStatus || tryWake
         self.onCommandCompleted = onCommandCompleted
         self.onPairingRejected = onPairingRejected
         self.metadataTime = metadataTime
@@ -159,9 +168,10 @@ final class DJIExperimentalBLEClient: NSObject, BLECameraDeviceClient {
     }
 
     func didConnect() {
+        guard actionWakeStage != .cancelled else { return }
         peripheral?.delegate = self
-        if requestsExperimentalActionWake, actionWakeProbe.phase == .idle {
-            actionWakeActive = true
+        if actionWakeStage == .requested {
+            actionWakeStage = .discovering
             actionWakeDeadline = commonModeTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
                 guard let self, let peripheral = self.peripheral, self.actionWakeActive else { return }
                 self.finishExperimentalActionWake(to: peripheral, reason: "DUML wake window expired")
@@ -177,12 +187,23 @@ final class DJIExperimentalBLEClient: NSObject, BLECameraDeviceClient {
         onStatus(cameraID, .connecting, "BLE link established; discovering DJI control characteristics.")
     }
 
-    func didDisconnect(error: Error?) {
+    // CoreBluetooth can still deliver callbacks between cancellation and
+    // didDisconnect. Retire the experiment synchronously, without a handoff.
+    func cancelExperimentalActionWake() {
+        guard requestsExperimentalActionWake, actionWakeStage != .cancelled else { return }
+        actionWakeStage = .cancelled
+        clearExperimentalActionWake()
+    }
+
+    private func clearExperimentalActionWake() {
         actionWakeDeadline?.invalidate()
         actionWakeDeadline = nil
-        actionWakeActive = false
-        actionWakeInitializingNotify = false
-        _ = actionWakeProbe.finish("BLE link disconnected")
+        pendingNanoWrites.removeAll()
+        _ = actionWakeProbe.finish("DUML exchange ended")
+    }
+
+    func didDisconnect(error: Error?) {
+        cancelExperimentalActionWake()
         commandDeadlineTimer?.invalidate()
         commandDeadlineTimer = nil
         for entry in commandTracker.removeAll() {
@@ -376,8 +397,9 @@ final class DJIExperimentalBLEClient: NSObject, BLECameraDeviceClient {
 
 extension DJIExperimentalBLEClient {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard actionWakeStage != .cancelled else { return }
         if let error {
-            onStatus(cameraID, .failed(error.localizedDescription), nil)
+            discoveryFailed(error)
             return
         }
 
@@ -394,8 +416,9 @@ extension DJIExperimentalBLEClient {
         didDiscoverCharacteristicsFor service: CBService,
         error: Error?
     ) {
+        guard actionWakeStage != .cancelled else { return }
         if let error {
-            onStatus(cameraID, .failed(error.localizedDescription), nil)
+            discoveryFailed(error)
             return
         }
 
@@ -433,6 +456,8 @@ extension DJIExperimentalBLEClient {
                 onLog("\(cameraName): awake Nano advertisement confirmed; requesting legacy camera status.")
                 scheduleInitialStatusProbe(to: peripheral)
             }
+        } else if actionWakeActive {
+            onStatus(cameraID, .connecting, "Trying experimental DJI Action wake. Accept MCAM if prompted.")
         } else if rSDKWriteCharacteristic != nil {
             onStatus(cameraID, .connecting, "DJI R SDK characteristics ready; waiting for protocol handshake.")
         } else if cameraBehavior.usesDJIRSDKControl {
@@ -447,6 +472,7 @@ extension DJIExperimentalBLEClient {
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
+        guard actionWakeStage != .cancelled, actionWakeStage != .requested else { return }
         if let error {
             onLog("\(cameraName): DJI notification error: \(error.localizedDescription)")
             return
@@ -496,13 +522,21 @@ extension DJIExperimentalBLEClient {
         didWriteValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        if actionWakeActive, actionWakeInitializingNotify,
-           characteristic.uuid == DJIRSDKBLEUUID.notifyCharacteristic {
-            actionWakeInitializingNotify = false
+        if actionWakeStage == .initializing, characteristic === rSDKNotifyCharacteristic {
             if let error {
-                onLog("\(cameraName): experimental FFF4 session initialization failed: \(error.localizedDescription)")
+                finishExperimentalActionWake(to: peripheral, reason: "FFF4 initialization failed (\(error.localizedDescription))")
+                return
             }
-            applyExperimentalActionWakeStep(actionWakeProbe.begin(), to: peripheral)
+            // The camera needs time after the FFF4 value write before it will
+            // accept session-open on FFF5. Keep the original deadline running.
+            actionWakeStage = .settling
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self, weak peripheral] in
+                guard let self, let peripheral, self.peripheral === peripheral,
+                      self.actionWakeStage == .settling, peripheral.state == .connected else { return }
+                self.actionWakeStage = .exchanging
+                let step = self.actionWakeProbe.begin(pairingIdentifier: DJIActionWakeProbe.pairingIdentifier())
+                self.applyExperimentalActionWakeStep(step, to: peripheral)
+            }
             return
         }
         if let error {
@@ -542,12 +576,18 @@ extension DJIExperimentalBLEClient {
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard actionWakeStage != .cancelled else { return }
         flushPendingRSDKWrites(to: peripheral)
         drainNanoWrites(to: peripheral)
     }
 }
 
 private extension DJIExperimentalBLEClient {
+    func discoveryFailed(_ error: Error) {
+        cancelExperimentalActionWake()
+        onStatus(cameraID, .failed(error.localizedDescription), requestsExperimentalActionWake ? error.localizedDescription : nil)
+    }
+
     enum RecordAction {
         case start
         case stop
@@ -562,7 +602,7 @@ private extension DJIExperimentalBLEClient {
     }
 
     var canUseRSDKControl: Bool {
-        hasCompletedRSDKHandshake && rSDKWriteCharacteristic != nil
+        actionWakeStage != .cancelled && hasCompletedRSDKHandshake && rSDKWriteCharacteristic != nil
             && (!requestsExperimentalActionWake || hasReportedRSDKReady)
     }
 
@@ -660,8 +700,10 @@ private extension DJIExperimentalBLEClient {
             let write = self.pendingNanoWrites.removeFirst()
             peripheral.writeValue(write.packet, for: characteristic, type: .withoutResponse)
             self.lastNanoWriteDate = Date()
+            let isPairing = write.packet.byte(at: 9) == 0x07 && write.packet.byte(at: 10) == 0x45
+            let detail = isPairing ? "SetPairingPIN (redacted)" : write.packet.hexString
             self.onLog(
-                "\(self.cameraName): DJI \(write.label) -> \(characteristic.debugLabel) (withoutResponse) \(write.packet.hexString)"
+                "\(self.cameraName): DJI \(write.label) -> \(characteristic.debugLabel) (withoutResponse) \(detail)"
             )
             self.drainNanoWrites(to: peripheral)
         }
@@ -890,7 +932,8 @@ private extension DJIExperimentalBLEClient {
     }
 
     func bootstrapRSDKIfReady(to peripheral: CBPeripheral) {
-        guard cameraBehavior.kind != .djiOsmoNano else { return }
+        guard actionWakeStage != .cancelled, actionWakeStage != .requested,
+              cameraBehavior.kind != .djiOsmoNano else { return }
         if actionWakeActive {
             startExperimentalActionWakeIfReady(to: peripheral)
             return
@@ -904,7 +947,7 @@ private extension DJIExperimentalBLEClient {
     }
 
     func startExperimentalActionWakeIfReady(to peripheral: CBPeripheral) {
-        guard actionWakeProbe.phase == .idle, !actionWakeInitializingNotify,
+        guard actionWakeStage == .discovering,
               let write = rSDKWriteCharacteristic, let notify = rSDKNotifyCharacteristic,
               notify.isNotifying else { return }
         if (write.properties.contains(.notify) || write.properties.contains(.indicate)), !write.isNotifying {
@@ -914,12 +957,12 @@ private extension DJIExperimentalBLEClient {
             finishExperimentalActionWake(to: peripheral, reason: "FFF5 does not support DUML writes")
             return
         }
-        if notify.properties.contains(.write) {
-            actionWakeInitializingNotify = true
-            peripheral.writeValue(Data([0x01, 0x00]), for: notify, type: .withResponse)
-        } else {
-            applyExperimentalActionWakeStep(actionWakeProbe.begin(), to: peripheral)
+        guard notify.properties.contains(.write) else {
+            finishExperimentalActionWake(to: peripheral, reason: "FFF4 does not support session initialization")
+            return
         }
+        actionWakeStage = .initializing
+        peripheral.writeValue(Data([0x01, 0x00]), for: notify, type: .withResponse)
     }
 
     func applyExperimentalActionWakeStep(_ step: DJIActionWakeProbe.Step, to peripheral: CBPeripheral) {
@@ -935,12 +978,8 @@ private extension DJIExperimentalBLEClient {
 
     func finishExperimentalActionWake(to peripheral: CBPeripheral, reason: String) {
         guard actionWakeActive else { return }
-        _ = actionWakeProbe.finish(reason)
-        actionWakeDeadline?.invalidate()
-        actionWakeDeadline = nil
-        actionWakeInitializingNotify = false
-        pendingNanoWrites.removeAll()
-        actionWakeActive = false
+        actionWakeStage = .handedOff
+        clearExperimentalActionWake()
         onLog("\(cameraName): experimental Action wake: \(reason); returning to normal R SDK handshake. Wake is unconfirmed until an awake R SDK status.")
         bootstrapRSDKIfReady(to: peripheral)
     }

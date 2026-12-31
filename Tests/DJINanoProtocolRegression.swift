@@ -35,11 +35,21 @@ enum DJINanoProtocolRegression {
         precondition(wakeFrame[9] == 0x53 && wakeFrame[10] == 0x10)
 
         // Explicit Action wake is a separate, finite protocol exchange.
+        let suite = "multicam.wake.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let identifier = DJIActionWakeProbe.pairingIdentifier(in: defaults)
+        precondition(identifier.utf8.count == 32)
+        precondition(DJIActionWakeProbe.pairingIdentifier(in: UserDefaults(suiteName: suite)!) == identifier)
+        defaults.removePersistentDomain(forName: suite)
+        precondition(DJIActionWakeProbe.pairingIdentifier(in: defaults) != identifier)
         var probe = DJIActionWakeProbe()
-        let begin = probe.begin()
+        let begin = probe.begin(pairingIdentifier: identifier)
         precondition(begin.writes.count == 2 && probe.phase == .pairing)
         precondition(begin.writes.allSatisfy(DJINanoProtocol.isValidFrame))
-        precondition(probe.begin().writes.isEmpty)
+        precondition(begin.writes[1][12..<44] == Data(identifier.utf8))
+        precondition(begin.writes[1][11..<49] != sequence[1].payload, "Action must not share Nano's identity")
+        precondition(probe.begin(pairingIdentifier: identifier).writes.isEmpty)
         let pairReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
                                              destination: 0x02, flags: 0xC0,
                                              commandSet: 0x07, commandID: 0x45,
@@ -47,6 +57,9 @@ enum DJINanoProtocolRegression {
         var badReply = pairReply
         badReply[badReply.count - 1] ^= 1
         precondition(probe.receive(badReply).writes.isEmpty && probe.phase == .pairing)
+        // This corrupt header claims a 1023-byte frame. The valid reply
+        // immediately after it must be recognized even across notifications.
+        precondition(probe.receive(Data([0x55, 0xFF, 0x07, 0x00])).writes.isEmpty)
         precondition(probe.receive(Data(pairReply.prefix(8))).writes.isEmpty)
         let wake = probe.receive(Data(pairReply.dropFirst(8)))
         precondition(wake.writes.count == 2 && probe.phase == .wake)
@@ -60,9 +73,9 @@ enum DJINanoProtocolRegression {
         precondition(completed.finished && probe.phase == .finished)
         precondition(completed.log?.contains("E0") == true)
         precondition(probe.receive(wakeReply).writes.isEmpty)
-        precondition(probe.begin().writes.isEmpty)
+        precondition(probe.begin(pairingIdentifier: identifier).writes.isEmpty)
         var approvalProbe = DJIActionWakeProbe()
-        _ = approvalProbe.begin()
+        _ = approvalProbe.begin(pairingIdentifier: identifier)
         let approvalNeeded = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
                                                    destination: 0x02, flags: 0xC0,
                                                    commandSet: 0x07, commandID: 0x45,
@@ -77,7 +90,7 @@ enum DJINanoProtocolRegression {
         precondition(approvalProbe.finish("timeout").finished)
         precondition(approvalProbe.receive(approved).writes.isEmpty)
         var denied = DJIActionWakeProbe()
-        _ = denied.begin()
+        _ = denied.begin(pairingIdentifier: identifier)
         let deniedReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
                                                destination: 0x02, flags: 0xC0,
                                                commandSet: 0x07, commandID: 0x45, payload: Data([1, 1]))

@@ -113,7 +113,7 @@ final class CameraStore {
         didSet { refreshCameraDiscoveryActivity() }
     }
     @ObservationIgnored private var userDisconnectedCameraIDs: Set<UUID> = []
-    @ObservationIgnored private var passiveDJIProbeCameraIDs: Set<UUID> = []
+    private var passiveDJIProbeCameraIDs: Set<UUID> = []
     @ObservationIgnored private var sleepingDJICameraIDs: Set<UUID> = []
     @ObservationIgnored private var nanoPassiveReconnectBlockedCameraIDs: Set<UUID> = []
     @ObservationIgnored private var explicitGoProWakeCameraIDs: Set<UUID> = []
@@ -845,7 +845,16 @@ final class CameraStore {
                 cameraModel: camera.model,
                 peripheral: peripheral,
                 onStatus: { [weak self] id, state, detail in
-                    events.deliverInOrder { [weak self] in self?.updateCamera(id, state: state, detail: detail) }
+                    events.deliverInOrder { [weak self] in
+                        guard let self else { return }
+                        self.updateCamera(id, state: state, detail: detail)
+                        if experimentalActionWake, case .failed = state {
+                            // Failure retires the event session and its timeout.
+                            // Close the link in the same turn, before another tap.
+                            self.clients[id] = nil
+                            self.scanner.disconnect(from: id)
+                        }
+                    }
                 },
                 onCameraStatus: { [weak self] id, update in
                     events.deliverInOrder { [weak self] in self?.updateCameraStatus(id, update: update) }
@@ -959,20 +968,38 @@ final class CameraStore {
         appendLog("Insta360 control method changed; cleared queued capture commands.")
     }
 
+    func isTryingExperimentalActionWake(_ camera: DiscoveredCamera) -> Bool {
+        camera.connectionState == .connecting
+            && (clients[camera.id] as? DJIExperimentalBLEClient)?.requestsExperimentalActionWake == true
+    }
+
+    func actionWakeUnavailableReason(for camera: DiscoveredCamera) -> String? {
+        if passiveDJIProbeCameraIDs.contains(camera.id) { return "Checking the connection…" }
+        if pendingStartCameraIDs.contains(camera.id) || stopState.needsReplay(camera.id)
+            || stopRecoveryDisconnectIDs.contains(camera.id) {
+            return "Waiting for capture to finish."
+        }
+        return nil
+    }
+
     func tryExperimentalDJIActionWake(_ requestedCamera: DiscoveredCamera) {
         guard let camera = cameras.first(where: { $0.id == requestedCamera.id }),
               camera.canTryExperimentalDJIActionWake, !isDemoMode else { return }
-        guard !passiveDJIProbeCameraIDs.contains(camera.id),
-              !pendingStartCameraIDs.contains(camera.id),
-              !stopState.needsReplay(camera.id),
-              !stopRecoveryDisconnectIDs.contains(camera.id) else {
-            appendLog("\(camera.name): Action wake probe skipped; another connection or capture operation is active.")
+        if let reason = actionWakeUnavailableReason(for: camera) {
+            setCameraDiagnostic("Action wake skipped. \(reason)", for: camera)
             return
         }
-        guard scanner.bluetoothState == .poweredOn,
-              scanner.peripheral(for: camera.id) != nil else {
-            appendLog("\(camera.name): Action wake probe cannot find a saved BLE peripheral; scanning for the camera.")
+        guard scanner.bluetoothState == .poweredOn else {
+            setCameraDiagnostic("Bluetooth is unavailable. Try Wake again when Bluetooth is on.", for: camera)
+            return
+        }
+        guard let peripheral = scanner.peripheral(for: camera.id) else {
+            setCameraDiagnostic("Scanning for the camera. Tap Try Wake again once it appears.", for: camera)
             refreshWakeScan(for: camera)
+            return
+        }
+        guard peripheral.state != .disconnecting else {
+            setCameraDiagnostic("The previous connection is closing. Try Wake again in a moment.", for: camera)
             return
         }
         reconnectTasksByCameraID.removeValue(forKey: camera.id)?.cancel()
@@ -2206,6 +2233,12 @@ private extension CameraStore {
                     return
                 }
 
+                if self.isTryingExperimentalActionWake(latest) {
+                    // BLE may have connected near the overall deadline. Cancel
+                    // setup now, before releasing the client and waiting for iOS.
+                    self.invalidateClientEventSession(for: id)
+                }
+
                 if latest.model == .insta360X5, !latest.usesInsta360GPSRemote, latest.insta360UsesSDK != true {
                     self.beginInsta360GPSFallback(for: id, reason: "Direct BLE setup timed out.")
                     return
@@ -3243,6 +3276,7 @@ private extension CameraStore {
     }
 
     func invalidateClientEventSession(for id: UUID) {
+        (clients[id] as? DJIExperimentalBLEClient)?.cancelExperimentalActionWake()
         clientEventSessions.removeValue(forKey: id)?.invalidate()
         nanoWakeProtocolReadyCameraIDs.remove(id)
     }

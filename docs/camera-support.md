@@ -72,16 +72,16 @@ GoPro factory and custom presets are discovered over Bluetooth with camera-provi
 
 Paired GoPros can wake for up to eight hours after sleep. Osmo Nano also supports Bluetooth wake. The Insta360 remote protocol provides a mode-cycle command; valid camera timer packets indicate recording, while missing or stale timers leave status unknown.
 
-
 ### Experimental Action DUML wake (hardware validation pending)
 
 The normal R SDK remote wake path needs a manufacturer-data advertisement that iOS cannot transmit. Independent [Mimo-style DUML protocol research](https://github.com/KonradIT/osmosis/blob/main/MEDIA_PROTOCOL.md#connection-ble-control) verifies connectivity on Action 4, 5 Pro and 6, not reliable deep-sleep wake. [Action 5 Pro tests](https://github.com/Padomart/osmo-sync/blob/main/docs/PROTOCOL.md#23-pairing-wake-credentials) reported the Nano wake command as unsupported even though a Mimo session was established.
 
-To test on physical hardware:
+The probe uses a pairing identifier unique to this installation. It waits 200 ms after FFF4 initialization before sending DUML session setup, pairing and wake commands on FFF5. It never retries DUML automatically or uses DUML for capture, settings or Wi-Fi. After a reply or 12 seconds on the BLE link, it switches to the R SDK on that link. The overall connection deadline is 35 seconds from the tap. A failed FFF4 write skips DUML. Discovery failure closes the connection.
 
-1. Pair an Action 4, 5 Pro or 6 normally in Multicam; note its firmware. Verify normal capture works before experimenting. Stop recording and disconnect.
-2. Put the camera into true sleep with the power/Quick Switch button. In Settings → Diagnostics → Experimental DJI Action Wake, tap **Try Wake** on that camera; accept MCAM if the camera prompts. Do not start capture on the camera as part of the wake test.
-3. Check the physical screen or awake state; share diagnostics even if nothing happens. A BLE link, pairing response and DUML wake response are not wake confirmation. The probe waits at most 12 seconds after BLE connection for the DUML exchange, then initiates the standard R SDK handshake (35-second overall connection timeout). If an awake R SDK status follows, verify the normal mode/readback and start/stop on a separate explicit request. If handoff fails, reconnect normally after manually waking the camera. No automatic DUML retry.
-4. Repeat separately for display-off standby and actual sleep, and for each model/firmware. Report the sleep method and whether the camera screen came on independently of the app. A successful normal reconnection on an already-awake camera does not demonstrate sleep wake.
+### Physical camera test
 
-Only the pairing, session setup, and wake DUML frames are used. No DUML capture commands, settings reads/writes, Wi-Fi joining, or automatic wake changes are included. The existing Nano behavior is unchanged.
+1. Note the camera model, firmware and iOS version. Pair normally in Multicam, verify recording works, stop recording and disconnect.
+2. With the camera awake, open Settings → Diagnostics → Experimental DJI Action Wake and tap **Try Wake**. Accept **MCAM** on the camera if prompted. Repeat after disconnecting to check whether it remembers approval.
+3. Run separate trials for display-off standby and true sleep via the power/Quick Switch button. Disconnect before each trial. Record when the screen comes on relative to the prompt and wake reply. Avoid pressing the shutter during the attempt.
+4. Save diagnostics after each trial, including timeouts and unsupported replies (E0). Look for an R SDK handshake followed by an awake status. A pairing or wake ACK alone cannot establish success.
+5. Check that the connection stays up for 30 seconds, then verify mode readback and explicitly start and stop recording. If the handoff fails, wake the camera manually and check ordinary reconnection. Record whether the camera still shows a remote connected. [Action 5 Pro protocol notes](https://github.com/Padomart/osmo-sync/blob/main/docs/PROTOCOL.md#106-alongside-duml) describe potential conflicts between these protocols on one link.
