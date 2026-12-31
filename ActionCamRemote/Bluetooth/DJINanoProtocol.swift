@@ -346,6 +346,7 @@ private extension Data {
 // One explicit, bounded DUML wake experiment. Only the R SDK can confirm readiness.
 struct DJIActionWakeProbe {
     enum Phase: Equatable { case idle, pairing, approval, wake, finished }
+    enum Channel { case fff4, fff5 }
     struct Step {
         var writes: [Data] = []
         var log: String? = nil
@@ -353,7 +354,8 @@ struct DJIActionWakeProbe {
     }
 
     private(set) var phase: Phase = .idle
-    private var buffer = Data()
+    private var partialFrames: [Channel: (bytes: Data, replyPhase: Phase?)] = [:]
+    private var queuedRequest: Data?
 
     // Approval belongs to this installation. Keep the same ID across cameras
     // and attempts so retries don't consume more pairing slots.
@@ -370,19 +372,33 @@ struct DJIActionWakeProbe {
     mutating func begin(pairingIdentifier: String) -> Step {
         guard phase == .idle else { return Step() }
         phase = .pairing
-        let pairing = DJINanoProtocol.pairingCommand(identifier: pairingIdentifier)
-        return Step(writes: [command(DJINanoProtocol.sessionOpenCommand, sequence: 0x802B),
-                             command(pairing, sequence: 0x8092)],
-                    log: "DUML session open and pairing requested")
+        let pairing = command(DJINanoProtocol.pairingCommand(identifier: pairingIdentifier), sequence: 0x8092)
+        queuedRequest = pairing
+        return Step(writes: [command(DJINanoProtocol.sessionOpenCommand, sequence: 0x802B), pairing],
+                    log: "DUML session open and pairing queued")
     }
 
-    mutating func receive(_ data: Data) -> Step {
+    // The paced BLE queue can stall between session open and pairing, or
+    // between keepalive and wake. Only the matching write opens its reply window.
+    mutating func didWrite(_ packet: Data) {
+        if packet == queuedRequest { queuedRequest = nil }
+    }
+
+    mutating func receive(_ data: Data, on channel: Channel = .fff4) -> Step {
         guard phase != .idle, phase != .finished else { return Step() }
+        // Independent notification streams share the same exchange state.
+        let partial = partialFrames.removeValue(forKey: channel)
+        var buffer = partial?.bytes ?? Data()
         buffer.append(data)
-        if buffer.count > 4096 { buffer.removeAll(); return Step(log: "DUML receive buffer exceeded limit") }
+        if buffer.count > 4096 { return Step(log: "DUML receive buffer exceeded limit") }
+        // A response must have started after its request was written. Keep
+        // that decision with a fragment across writes and phase changes.
+        let incomingPhase = queuedRequest == nil ? phase : nil
+        var replyPhase = partial?.replyPhase
         var result = Step()
         while let start = buffer.firstIndex(of: 0x55) {
             buffer.removeSubrange(buffer.startIndex..<start)
+            if buffer.count <= data.count { replyPhase = incomingPhase }
             guard buffer.count >= 4 else { break }
             guard let length = DJINanoProtocol.frameLength(in: buffer) else {
                 buffer.removeFirst()
@@ -395,19 +411,20 @@ struct DJIActionWakeProbe {
                 continue
             }
             buffer.removeFirst(length)
-            let step = handle(frame)
+            let step = handle(frame, replyPhase: replyPhase)
             result.writes += step.writes
             if let log = step.log { result.log = log }
             if step.finished { result.finished = true; break }
         }
-        if buffer.firstIndex(of: 0x55) == nil { buffer.removeAll() }
+        if !result.finished, buffer.first == 0x55 { partialFrames[channel] = (buffer, replyPhase) }
         return result
     }
 
     mutating func finish(_ reason: String) -> Step {
         guard phase != .finished else { return Step() }
         phase = .finished
-        buffer.removeAll()
+        partialFrames.removeAll()
+        queuedRequest = nil
         return Step(log: reason, finished: true)
     }
 
@@ -419,12 +436,13 @@ struct DJIActionWakeProbe {
 
     private mutating func wake() -> Step {
         phase = .wake
-        return Step(writes: [command(DJINanoProtocol.keepAliveCommand, sequence: 0x802B),
-                             command(DJINanoProtocol.wakeCommand, sequence: 0x8053)],
-                    log: "DUML pairing accepted; sending wake once")
+        let wake = command(DJINanoProtocol.wakeCommand, sequence: 0x8053)
+        queuedRequest = wake
+        return Step(writes: [command(DJINanoProtocol.keepAliveCommand, sequence: 0x802B), wake],
+                    log: "DUML pairing accepted; wake queued once")
     }
 
-    private mutating func handle(_ frame: Data) -> Step {
+    private mutating func handle(_ frame: Data, replyPhase: Phase?) -> Step {
         let bytes = Array(frame)
         let sender = bytes[4], receiver = bytes[5], flags = bytes[8]
         let sequence = UInt16(bytes[6]) << 8 | UInt16(bytes[7])
@@ -432,6 +450,7 @@ struct DJIActionWakeProbe {
         let payload = Data(bytes[11 ..< bytes.count - 2])
         guard receiver == DJINanoProtocol.appAddress else { return Step() }
         let response = flags & 0x80 != 0
+        if response, replyPhase != phase { return Step() }
         if phase == .pairing, response, sender == DJINanoProtocol.wifiAddress,
            set == 0x07, id == 0x45, sequence == 0x8092 {
             guard payload.first == 0 else { return finish("DUML pairing rejected") }

@@ -54,6 +54,13 @@ enum DJINanoProtocolRegression {
                                              destination: 0x02, flags: 0xC0,
                                              commandSet: 0x07, commandID: 0x45,
                                              payload: Data([0, 1]))
+        probe.didWrite(begin.writes[0])
+        precondition(probe.receive(pairReply).writes.isEmpty && probe.phase == .pairing,
+                     "Session open does not authorize a pairing reply")
+        _ = probe.receive(pairReply.prefix(8))
+        probe.didWrite(begin.writes[1])
+        precondition(probe.receive(pairReply.dropFirst(8)).writes.isEmpty && probe.phase == .pairing,
+                     "A reply that began before the write is stale even if it finishes afterward")
         var badReply = pairReply
         badReply[badReply.count - 1] ^= 1
         precondition(probe.receive(badReply).writes.isEmpty && probe.phase == .pairing)
@@ -69,13 +76,17 @@ enum DJINanoProtocolRegression {
                                              destination: 0x02, flags: 0x80,
                                              commandSet: 0x53, commandID: 0x10,
                                              payload: Data([0xE0]))
+        probe.didWrite(wake.writes[0])
+        precondition(!probe.receive(wakeReply).finished, "Keepalive does not authorize a wake reply")
+        probe.didWrite(wake.writes[1])
         let completed = probe.receive(wakeReply)
         precondition(completed.finished && probe.phase == .finished)
         precondition(completed.log?.contains("E0") == true)
         precondition(probe.receive(wakeReply).writes.isEmpty)
         precondition(probe.begin(pairingIdentifier: identifier).writes.isEmpty)
         var approvalProbe = DJIActionWakeProbe()
-        _ = approvalProbe.begin(pairingIdentifier: identifier)
+        let approvalStart = approvalProbe.begin(pairingIdentifier: identifier)
+        approvalProbe.didWrite(approvalStart.writes[1])
         let approvalNeeded = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
                                                    destination: 0x02, flags: 0xC0,
                                                    commandSet: 0x07, commandID: 0x45,
@@ -90,7 +101,8 @@ enum DJINanoProtocolRegression {
         precondition(approvalProbe.finish("timeout").finished)
         precondition(approvalProbe.receive(approved).writes.isEmpty)
         var denied = DJIActionWakeProbe()
-        _ = denied.begin(pairingIdentifier: identifier)
+        let deniedStart = denied.begin(pairingIdentifier: identifier)
+        denied.didWrite(deniedStart.writes[1])
         let deniedReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
                                                destination: 0x02, flags: 0xC0,
                                                commandSet: 0x07, commandID: 0x45, payload: Data([1, 1]))
