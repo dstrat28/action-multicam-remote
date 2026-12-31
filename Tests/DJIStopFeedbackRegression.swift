@@ -6,6 +6,10 @@ import Foundation
 enum DJIStopFeedbackRegression {
     static func main() async {
         checkRSDKRecordingAfterVerificationBurst()
+        for scenario in WakeScenario.allCases {
+            await checkExperimentalActionWakeHandoff(scenario)
+        }
+        await checkExperimentalWakeSetupFailures()
         let peripheral = CBPeripheral()
         let characteristic = CBCharacteristic(uuid: CBUUID(string: "FFF1"), properties: [.writeWithoutResponse, .notify])
         let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [characteristic])
@@ -106,20 +110,231 @@ enum DJIStopFeedbackRegression {
         client.didDisconnect(error: nil)
         await checkNanoPolling()
         await checkPairingRejection()
-        print("DJI checks passed: R SDK verification backlog, Nano Stop confirmation, and pairing rejection.")
+        print("DJI checks passed: Action wake, R SDK verification backlog, Nano Stop confirmation, and pairing rejection.")
+    }
+
+    private enum WakeScenario: CaseIterable {
+        case normal, blockedWrites, interleavedNotifications, coalescedStatus, splitStatus
+    }
+
+    private static func checkExperimentalActionWakeHandoff(_ scenario: WakeScenario) async {
+        let peripheral = CBPeripheral()
+        peripheral.maximumLength = scenario == .normal ? 51 : 128
+        let notify = CBCharacteristic(uuid: CBUUID(string: "FFF4"), properties: [.notify, .write])
+        let writer = CBCharacteristic(uuid: CBUUID(string: "FFF5"), properties: [.notify, .writeWithoutResponse])
+        let unrelated = CBCharacteristic(uuid: CBUUID(string: "FFF6"), properties: [.notify])
+        let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [notify, writer, unrelated])
+        var states: [CameraConnectionState] = []
+        var logs: [String] = []
+        var firstWrite: ContinuousClock.Instant?
+        let client = DJIExperimentalBLEClient(cameraID: UUID(), cameraName: "Osmo Action 6",
+            cameraModel: .djiOsmoAction6, peripheral: peripheral,
+            onStatus: { _, state, _ in states.append(state) },
+            onCameraStatus: { _, _ in }, onProtocolActivity: { _ in }, onNanoPairingStatus: { _, _ in },
+            hasConfirmedAwakeNanoAdvertisement: false, onLog: { message in
+                logs.append(message)
+                if firstWrite == nil, peripheral.writes.last?.characteristic === writer { firstWrite = .now }
+            },
+            experimentalActionWake: true,
+            onPairingRejected: { _, _ in preconditionFailure("Unexpected rejection") })
+        func receive(_ packet: Data, on characteristic: CBCharacteristic? = nil) {
+            let channel = characteristic ?? notify
+            channel.value = packet
+            client.peripheral(peripheral, didUpdateValueFor: channel, error: nil)
+        }
+        func resumeWrites() {
+            peripheral.canSendWriteWithoutResponse = true
+            client.peripheralIsReady(toSendWriteWithoutResponse: peripheral)
+        }
+        func waitForPacedWrites(_ count: Int) async {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while peripheral.writes.count < count, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            precondition(peripheral.writes.count == count)
+        }
+        client.didConnect()
+        client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
+        precondition(!unrelated.isNotifying, "Try Wake only subscribes to FFF4 and FFF5")
+        precondition(peripheral.writes.count == 1 && peripheral.writes[0].data == Data([1, 0]))
+        let initialized = ContinuousClock.now
+        client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+        client.peripheral(peripheral, didUpdateNotificationStateFor: writer, error: nil)
+        await waitForPacedWrites(3)
+        precondition(initialized.duration(to: firstWrite!) >= .milliseconds(200))
+        precondition(peripheral.writes.dropFirst().allSatisfy { $0.data.first == 0x55 })
+        let identifier = peripheral.writes[2].data[12..<44].map { String(format: "%02X", $0) }.joined(separator: " ")
+        precondition(logs.contains { $0.contains("SetPairingPIN (redacted)") })
+        precondition(!logs.contains { $0.contains(identifier) })
+        precondition(client.send(.startRecording).status == .skipped)
+        let pairReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07, destination: 0x02,
+            flags: 0xC0, commandSet: 0x07, commandID: 0x45, payload: Data([0, 1]))
+        let wakeReply = DJINanoProtocol.frame(sequenceNumber: 0x8053, source: 0x1C, destination: 0x02,
+            flags: 0x80, commandSet: 0x53, commandID: 0x10, payload: Data([1, 0, 0, 0]))
+        if scenario == .interleavedNotifications {
+            receive(pairReply.prefix(8))
+            receive(DJINanoProtocol.frame(sequenceNumber: 123, source: 0x48, destination: 0x02,
+                flags: 0x40, commandSet: 0, commandID: 0x81, payload: Data([1])), on: writer)
+            receive(pairReply.dropFirst(8))
+            await waitForPacedWrites(6)
+            precondition(peripheral.writes[3].data[10] == 0x81, "Answer FFF5 without losing the FFF4 fragment")
+        } else {
+            if scenario == .blockedWrites { peripheral.canSendWriteWithoutResponse = false }
+            receive(pairReply)
+            if scenario == .blockedWrites {
+                receive(wakeReply)
+                precondition(!logs.contains { $0.contains("DUML wake response") }, "No reply before the wake write")
+                resumeWrites()
+            }
+            await waitForPacedWrites(5)
+        }
+        let handoffIndex = peripheral.writes.count
+        precondition(peripheral.writes.last?.data[9] == 0x53)
+        receive(wakeReply)
+        precondition(peripheral.writes.last?.data.first == 0xAA)
+        precondition(!states.contains(.connected), "DUML wake ACK must not enable controls")
+        precondition(client.send(.startRecording).status == .skipped)
+        let verification = """
+            aa 33 00 02 00 00 00 00 01 00 98 2f 00 19 55 ff 00 00 00 00 00 00 00 00 00 00
+            00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 a0 79 a5 fa
+            """
+        let verify = Data(verification.split(whereSeparator: \.isWhitespace).map { UInt8($0, radix: 16)! })
+        func checksum<T: FixedWidthInteger>(_ packet: Data, polynomial: T) -> T {
+            var value: T = 0x3AA3
+            for byte in packet {
+                value ^= T(byte)
+                for _ in 0..<8 { value = (value >> 1) ^ (value & 1 == 1 ? polynomial : 0) }
+            }
+            return value.littleEndian
+        }
+        var frame = Data([0xAA, 56, 0, 0x02, 0, 0, 0, 0, 2, 0])
+        let header = checksum(frame, polynomial: UInt16(0xA001))
+        frame.append(contentsOf: withUnsafeBytes(of: header, Array.init))
+        frame.append(contentsOf: [0x1D, 0x02])
+        var payload = Data(repeating: 0, count: 38)
+        payload[0] = 1; payload[1] = 1; payload[28] = 0
+        frame.append(payload)
+        let crc = checksum(frame, polynomial: UInt32(0xEDB88320))
+        frame.append(contentsOf: withUnsafeBytes(of: crc, Array.init))
+        switch scenario {
+        case .normal:
+            receive(verify)
+        case .interleavedNotifications:
+            receive(verify.prefix(19))
+            receive(wakeReply) // A late DUML duplicate must not corrupt R SDK reassembly.
+            receive(verify.dropFirst(19))
+        case .coalescedStatus:
+            receive(verify + frame)
+        case .splitStatus:
+            receive(verify + frame.prefix(20))
+            // One notification ends the stale report and starts a fresh one.
+            receive(frame.dropFirst(20) + frame.prefix(8))
+        case .blockedWrites:
+            peripheral.canSendWriteWithoutResponse = false
+            receive(verify)
+            receive(frame)
+            precondition(!states.contains(.connected), "Queued verification cannot authorize an awake report")
+            precondition(client.send(.startRecording).status == .skipped)
+            receive(frame.prefix(20))
+            resumeWrites()
+            receive(frame.dropFirst(20))
+            precondition(peripheral.writes.dropFirst(handoffIndex).map { $0.data[13] } == [0x19, 0x19, 0x05])
+        }
+        precondition(!states.contains(.connected), "An awake report begun before verification is stale in \(scenario)")
+        precondition(client.send(.startRecording).status == .skipped, "Require a fresh status after verification")
+        if scenario != .splitStatus { receive(frame.prefix(8)) }
+        receive(frame.dropFirst(8))
+        precondition(states.last == .connected)
+        let otherService = CBService(uuid: CBUUID(string: "180F"), characteristics: [])
+        client.peripheral(peripheral, didDiscoverCharacteristicsFor: otherService, error: nil)
+        client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
+        client.peripheral(peripheral, didDiscoverServices: NSError(domain: "late", code: 1))
+        receive(frame)
+        precondition(states.last == .connected, "Late discovery must not return a ready camera to connecting")
+        precondition(client.send(.startRecording).status == .sent)
+        precondition(peripheral.writes.last?.data.first == 0xAA && peripheral.writes.last?.data[13] == 0x03)
+        precondition(peripheral.writes.dropFirst(handoffIndex).allSatisfy { $0.data.first == 0xAA },
+                     "All writes after wake must use R SDK only")
+        precondition(peripheral.writes.allSatisfy { $0.data.count <= peripheral.maximumLength })
+        client.didDisconnect(error: nil)
+    }
+
+    private static func checkExperimentalWakeSetupFailures() async {
+        enum Scenario: CaseIterable {
+            case unsupported, writeFailure, cancelWhileSettling, cancelWhileBlocked, shortPairing, shortHandoff
+            case limitChangedWhileQueued
+        }
+        for scenario in Scenario.allCases {
+            let peripheral = CBPeripheral()
+            peripheral.maximumLength = scenario == .shortPairing || scenario == .shortHandoff ? 20 : 128
+            let notify = CBCharacteristic(uuid: DJIRSDKBLEUUID.notifyCharacteristic,
+                properties: [.unsupported, .shortHandoff, .limitChangedWhileQueued].contains(scenario)
+                    ? [.notify] : [.notify, .write])
+            let writer = CBCharacteristic(uuid: DJIRSDKBLEUUID.writeCharacteristic, properties: [.notify, .writeWithoutResponse])
+            let service = CBService(uuid: DJIRSDKBLEUUID.service, characteristics: [notify, writer])
+            var failures: [String] = []
+            let client = DJIExperimentalBLEClient(cameraID: UUID(), cameraName: "Osmo Action 5 Pro",
+                cameraModel: .djiOsmoAction5Pro, peripheral: peripheral, onStatus: { _, state, _ in
+                    if case let .failed(message) = state { failures.append(message) }
+                },
+                onCameraStatus: { _, _ in }, onProtocolActivity: { _ in }, onNanoPairingStatus: { _, _ in },
+                hasConfirmedAwakeNanoAdvertisement: false, onLog: { _ in }, experimentalActionWake: true,
+                onPairingRejected: { _, _ in preconditionFailure("Unexpected rejection") })
+            if scenario == .limitChangedWhileQueued { peripheral.canSendWriteWithoutResponse = false }
+            client.didConnect()
+            client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
+            switch scenario {
+            case .unsupported, .shortHandoff: break
+            case .limitChangedWhileQueued:
+                precondition(failures.isEmpty && peripheral.writes.isEmpty)
+                peripheral.maximumLength = 20
+                peripheral.canSendWriteWithoutResponse = true
+                client.peripheralIsReady(toSendWriteWithoutResponse: peripheral)
+            case .shortPairing:
+                client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+            case .writeFailure:
+                client.peripheral(peripheral, didWriteValueFor: notify, error: NSError(domain: "test", code: 1))
+            case .cancelWhileSettling, .cancelWhileBlocked:
+                peripheral.canSendWriteWithoutResponse = false
+                client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+                if scenario == .cancelWhileBlocked { try? await Task.sleep(for: .milliseconds(300)) }
+                client.cancelExperimentalActionWake()
+                peripheral.canSendWriteWithoutResponse = true
+                client.peripheralIsReady(toSendWriteWithoutResponse: peripheral)
+            }
+            // A late setup callback must never restart the experiment.
+            client.peripheral(peripheral, didWriteValueFor: notify, error: nil)
+            try? await Task.sleep(for: .milliseconds(300))
+            let writes = peripheral.writes.filter { $0.characteristic === writer }
+            switch scenario {
+            case .unsupported, .writeFailure:
+                precondition(writes.count == 1 && writes[0].data.first == 0xAA, "Skip DUML and return to R SDK")
+            case .cancelWhileSettling, .cancelWhileBlocked:
+                precondition(writes.isEmpty, "Cancellation must discard pending work without handoff")
+            case .shortPairing, .shortHandoff, .limitChangedWhileQueued:
+                client.peripheralIsReady(toSendWriteWithoutResponse: peripheral)
+                precondition(peripheral.writes.allSatisfy { $0.characteristic !== writer },
+                             "An undersized link must not start a partial exchange")
+                precondition(failures.count == 1 && failures[0].contains("20") && failures[0].contains("51"))
+            }
+            precondition(client.send(.startRecording).status == .skipped)
+            client.didDisconnect(error: nil)
+        }
     }
 
     private static func checkRSDKRecordingAfterVerificationBurst() {
         let peripheral = CBPeripheral()
         let notify = CBCharacteristic(uuid: CBUUID(string: "FFF4"), properties: [.notify])
         let writer = CBCharacteristic(uuid: CBUUID(string: "FFF5"), properties: [.writeWithoutResponse])
-        let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [notify, writer])
+        let unrelated = CBCharacteristic(uuid: CBUUID(string: "FFF6"), properties: [.notify])
+        let service = CBService(uuid: CBUUID(string: "FFF0"), characteristics: [notify, writer, unrelated])
         let client = DJIExperimentalBLEClient(cameraID: UUID(), cameraName: "Osmo Action 6",
             cameraModel: .djiOsmoAction6, peripheral: peripheral, onStatus: { _, _, _ in },
             onCameraStatus: { _, _ in }, onProtocolActivity: { _ in }, onNanoPairingStatus: { _, _ in },
             hasConfirmedAwakeNanoAdvertisement: false, onLog: { _ in },
             onPairingRejected: { _, _ in preconditionFailure("Unexpected verification rejection") })
         client.peripheral(peripheral, didDiscoverCharacteristicsFor: service, error: nil)
+        precondition(unrelated.isNotifying, "Normal R SDK discovery must retain existing subscriptions")
 
         func receive(_ packet: Data) {
             notify.value = packet

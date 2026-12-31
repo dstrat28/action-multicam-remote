@@ -19,7 +19,7 @@ struct DJINanoProtocol {
         case unexpected(UInt8)
     }
 
-    private static let pairingIdentifier = "5f8e0d34c1a749b6a2713e90d4c25f68"
+    private static let nanoPairingIdentifier = "5f8e0d34c1a749b6a2713e90d4c25f68"
 
     struct Command: Equatable {
         var label: String
@@ -84,37 +84,32 @@ struct DJINanoProtocol {
     }
 
     static var wakeSequence: [Command] {
-        [
-            Command(
-                label: "Nano session open",
-                destination: sessionAddress,
-                commandSet: 0x00,
-                commandID: 0x2B,
-                payload: Data([0x04, 0x00])
-            ),
-            Command(
-                label: "Nano SetPairingPIN",
-                destination: wifiAddress,
-                commandSet: 0x07,
-                commandID: 0x45,
-                payload: pairingPayload
-            ),
-            Command(
-                label: "Nano session keepalive",
-                destination: sessionAddress,
-                commandSet: 0x00,
-                commandID: 0x2B,
-                payload: Data([0x01, 0x01])
-            ),
-            Command(
-                label: "Nano wake",
-                destination: systemAddress,
-                commandSet: 0x53,
-                commandID: 0x10,
-                payload: Data([0x00, 0x00, 0x00, 0x00])
-            ),
-        ]
+        [sessionOpenCommand, pairingCommand(identifier: nanoPairingIdentifier), keepAliveCommand, wakeCommand]
     }
+
+    static let sessionOpenCommand = Command(
+        label: "Nano session open",
+        destination: sessionAddress,
+        commandSet: 0x00,
+        commandID: 0x2B,
+        payload: Data([0x04, 0x00])
+    )
+
+    static func pairingCommand(identifier: String) -> Command {
+        var payload = Data()
+        appendPackedString(identifier, to: &payload)
+        appendPackedString(pairingToken, to: &payload)
+        return Command(label: "Nano SetPairingPIN", destination: wifiAddress,
+                       commandSet: 0x07, commandID: 0x45, payload: payload)
+    }
+
+    static let wakeCommand = Command(
+        label: "Nano wake",
+        destination: systemAddress,
+        commandSet: 0x53,
+        commandID: 0x10,
+        payload: Data(repeating: 0, count: 4)
+    )
 
     static let keepAliveCommand = Command(
         label: "Nano session keepalive",
@@ -190,6 +185,20 @@ struct DJINanoProtocol {
         return bytes
     }
 
+    /// Only trust a declared length after checking the DUML v1 header.
+    static func frameLength(in data: Data) -> Int? {
+        let header = Array(data.prefix(4))
+        guard header.count == 4, header[0] == 0x55, header[2] >> 2 == 1,
+              headerChecksum(for: data.prefix(3)) == header[3] else { return nil }
+        let length = Int(header[2] & 0x03) << 8 | Int(header[1])
+        return length >= 13 ? length : nil
+    }
+
+    static func isValidFrame(_ frame: Data) -> Bool {
+        guard frameLength(in: frame) == frame.count else { return false }
+        return packetChecksum(for: frame.dropLast(2)) == frame.littleEndianUInt16(at: frame.count - 2)
+    }
+
     static func shootingModeByte(from statusPayload: Data) -> UInt8? {
         statusPayload.count > 57 ? statusPayload[statusPayload.index(statusPayload.startIndex, offsetBy: 57)] : nil
     }
@@ -250,13 +259,6 @@ struct DJINanoProtocol {
         case let value:
             return .unexpected(value)
         }
-    }
-
-    private static var pairingPayload: Data {
-        var payload = Data()
-        appendPackedString(pairingIdentifier, to: &payload)
-        appendPackedString(pairingToken, to: &payload)
-        return payload
     }
 
     private static func appendPackedString(_ value: String, to data: inout Data) {
@@ -338,5 +340,156 @@ private extension Data {
         append(UInt8((value >> 8) & 0xFF))
         append(UInt8((value >> 16) & 0xFF))
         append(UInt8((value >> 24) & 0xFF))
+    }
+}
+
+// One explicit, bounded DUML wake experiment. Only the R SDK can confirm readiness.
+struct DJIActionWakeProbe {
+    enum Phase: Equatable { case idle, pairing, approval, wake, finished }
+    enum Channel { case fff4, fff5 }
+    enum Completion { case handoff, pairingRejected }
+    struct Step {
+        var writes: [Data] = []
+        var log: String? = nil
+        var completion: Completion?
+    }
+
+    private(set) var phase: Phase = .idle
+    private var partialFrames: [Channel: (bytes: Data, replyPhase: Phase?)] = [:]
+    private var queuedRequest: Data?
+
+    // Approval belongs to this installation. Keep the same ID across cameras
+    // and attempts so retries don't consume more pairing slots.
+    static func pairingIdentifier(in defaults: UserDefaults = .standard) -> String {
+        let key = "djiActionWakePairingID.v1"
+        if let saved = defaults.string(forKey: key), saved.utf8.count == 32, saved.allSatisfy(\.isHexDigit) {
+            return saved
+        }
+        let identifier = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        defaults.set(identifier, forKey: key)
+        return identifier
+    }
+
+    mutating func begin(pairingIdentifier: String) -> Step {
+        guard phase == .idle else { return Step() }
+        phase = .pairing
+        let pairing = command(DJINanoProtocol.pairingCommand(identifier: pairingIdentifier), sequence: 0x8092)
+        queuedRequest = pairing
+        return Step(writes: [command(DJINanoProtocol.sessionOpenCommand, sequence: 0x802B), pairing],
+                    log: "DUML session open and pairing queued")
+    }
+
+    // The paced BLE queue can stall between session open and pairing, or
+    // between keepalive and wake. Only the matching write opens its reply window.
+    mutating func didWrite(_ packet: Data) {
+        if packet == queuedRequest { queuedRequest = nil }
+    }
+
+    mutating func receive(_ data: Data, on channel: Channel = .fff4) -> Step {
+        guard phase != .idle, phase != .finished else { return Step() }
+        // Independent notification streams share the same exchange state.
+        let partial = partialFrames.removeValue(forKey: channel)
+        var buffer = partial?.bytes ?? Data()
+        buffer.append(data)
+        if buffer.count > 4096 { return Step(log: "DUML receive buffer exceeded limit") }
+        // A response must have started after its request was written. Keep
+        // that decision with a fragment across writes and phase changes.
+        let incomingPhase = queuedRequest == nil ? phase : nil
+        var replyPhase = partial?.replyPhase
+        var result = Step()
+        while let start = buffer.firstIndex(of: 0x55) {
+            buffer.removeSubrange(buffer.startIndex..<start)
+            if buffer.count <= data.count { replyPhase = incomingPhase }
+            guard buffer.count >= 4 else { break }
+            guard let length = DJINanoProtocol.frameLength(in: buffer) else {
+                buffer.removeFirst()
+                continue
+            }
+            guard buffer.count >= length else { break }
+            let frame = Data(buffer.prefix(length))
+            guard DJINanoProtocol.isValidFrame(frame) else {
+                buffer.removeFirst()
+                continue
+            }
+            buffer.removeFirst(length)
+            let step = handle(frame, replyPhase: replyPhase)
+            if step.completion != nil { return step }
+            result.writes += step.writes
+            if let log = step.log { result.log = log }
+        }
+        if buffer.first == 0x55 { partialFrames[channel] = (buffer, replyPhase) }
+        return result
+    }
+
+    mutating func finish(_ reason: String, completion: Completion = .handoff) -> Step {
+        guard phase != .finished else { return Step() }
+        phase = .finished
+        partialFrames.removeAll()
+        queuedRequest = nil
+        return Step(log: reason, completion: completion)
+    }
+
+    private func command(_ command: DJINanoProtocol.Command, sequence: UInt16) -> Data {
+        DJINanoProtocol.frame(sequenceNumber: sequence, destination: command.destination,
+                              commandSet: command.commandSet, commandID: command.commandID,
+                              payload: command.payload)
+    }
+
+    private mutating func wake() -> Step {
+        phase = .wake
+        let wake = command(DJINanoProtocol.wakeCommand, sequence: 0x8053)
+        queuedRequest = wake
+        return Step(writes: [command(DJINanoProtocol.keepAliveCommand, sequence: 0x802B), wake],
+                    log: "DUML pairing accepted; wake queued once")
+    }
+
+    private mutating func handle(_ frame: Data, replyPhase: Phase?) -> Step {
+        let bytes = Array(frame)
+        let sender = bytes[4], receiver = bytes[5], flags = bytes[8]
+        let sequence = UInt16(bytes[6]) << 8 | UInt16(bytes[7])
+        let set = bytes[9], id = bytes[10]
+        let payload = Data(bytes[11 ..< bytes.count - 2])
+        guard receiver == DJINanoProtocol.appAddress else { return Step() }
+        let response = flags & 0x80 != 0
+        if response, replyPhase != phase { return Step() }
+        if phase == .pairing, response, sender == DJINanoProtocol.wifiAddress,
+           set == 0x07, id == 0x45, sequence == 0x8092 {
+            guard let result = payload.first else { return finish("DUML pairing response unsupported") }
+            guard result == 0 else { return finish("DUML pairing rejected", completion: .pairingRejected) }
+            switch DJINanoProtocol.pairingStatus(fromSetPairingResponse: payload) {
+            case .alreadyPaired: return wake()
+            case .approvalRequired:
+                phase = .approval
+                return Step(log: "DUML pairing needs on-camera MCAM approval")
+            default: return finish("DUML pairing response unsupported")
+            }
+        }
+        if !response, flags & 0x40 != 0 {
+            if phase == .approval, sender == DJINanoProtocol.wifiAddress, set == 0x07, id == 0x46 {
+                guard payload.first == 1 else {
+                    return finish("DUML pairing approval denied", completion: .pairingRejected)
+                }
+                let ack = acknowledge(frame, payload: payload)
+                var step = wake()
+                step.writes.insert(ack, at: 0)
+                return step
+            }
+            if set == 0x00, id == 0x81 {
+                return Step(writes: [acknowledge(frame, payload: DJINanoProtocol.appDeviceInfo)])
+            }
+        }
+        if phase == .wake, response, sender == DJINanoProtocol.systemAddress,
+           set == 0x53, id == 0x10, sequence == 0x8053 {
+            let hex = payload.map { String(format: "%02X", $0) }.joined(separator: " ")
+            return finish("DUML wake response: \(hex) (not proof of awake)")
+        }
+        return Step()
+    }
+
+    private func acknowledge(_ frame: Data, payload: Data) -> Data {
+        let b = Array(frame)
+        return DJINanoProtocol.frame(sequenceNumber: UInt16(b[6]) << 8 | UInt16(b[7]),
+                                    source: b[5], destination: b[4], flags: 0xC0,
+                                    commandSet: b[9], commandID: b[10], payload: payload)
     }
 }

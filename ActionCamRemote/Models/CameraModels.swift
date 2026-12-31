@@ -281,6 +281,10 @@ struct GoProAdvertisementClassifier {
 }
 
 extension CameraModel {
+    var supportsExperimentalDJIActionWake: Bool {
+        self == .djiOsmoAction4 || self == .djiOsmoAction5Pro || self == .djiOsmoAction6
+    }
+
     var isOpenGoProCompatible: Bool {
         switch self {
         case .goproLitHero,
@@ -1154,6 +1158,17 @@ struct DiscoveredCamera: Identifiable, Equatable, Codable {
             return (behavior.kind == .insta360Direct && isPaired) || canWakeFromSleep
         case .connecting, .connected, .reconnecting, .unsupported:
             return false
+        }
+    }
+
+    /// Diagnostic-only experiment; deliberately does not make sleeping
+    /// Action cameras selectable for recording or the normal Wake flow.
+    var canTryExperimentalDJIActionWake: Bool {
+        guard isPaired, isSupportedByApp, brand == .dji, model.supportsExperimentalDJIActionWake,
+              recordingState != .recording, recordingState != .starting else { return false }
+        switch connectionState {
+        case .discovered, .disconnected, .failed: return true
+        case .connecting, .connected, .reconnecting, .unsupported: return false
         }
     }
 

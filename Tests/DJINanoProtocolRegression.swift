@@ -34,6 +34,81 @@ enum DJINanoProtocolRegression {
         precondition(wakeFrame[8] == 0x40)
         precondition(wakeFrame[9] == 0x53 && wakeFrame[10] == 0x10)
 
+        // Explicit Action wake is a separate, finite protocol exchange.
+        let suite = "multicam.wake.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let identifier = DJIActionWakeProbe.pairingIdentifier(in: defaults)
+        precondition(identifier.utf8.count == 32)
+        precondition(DJIActionWakeProbe.pairingIdentifier(in: UserDefaults(suiteName: suite)!) == identifier)
+        defaults.removePersistentDomain(forName: suite)
+        precondition(DJIActionWakeProbe.pairingIdentifier(in: defaults) != identifier)
+        var probe = DJIActionWakeProbe()
+        let begin = probe.begin(pairingIdentifier: identifier)
+        precondition(begin.writes.count == 2 && probe.phase == .pairing)
+        precondition(begin.writes.allSatisfy(DJINanoProtocol.isValidFrame))
+        precondition(begin.writes[1][12..<44] == Data(identifier.utf8))
+        precondition(begin.writes[1][11..<49] != sequence[1].payload, "Action must not share Nano's identity")
+        precondition(probe.begin(pairingIdentifier: identifier).writes.isEmpty)
+        let pairReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
+                                             destination: 0x02, flags: 0xC0,
+                                             commandSet: 0x07, commandID: 0x45,
+                                             payload: Data([0, 1]))
+        probe.didWrite(begin.writes[0])
+        precondition(probe.receive(pairReply).writes.isEmpty && probe.phase == .pairing,
+                     "Session open does not authorize a pairing reply")
+        _ = probe.receive(pairReply.prefix(8))
+        probe.didWrite(begin.writes[1])
+        precondition(probe.receive(pairReply.dropFirst(8)).writes.isEmpty && probe.phase == .pairing,
+                     "A reply that began before the write is stale even if it finishes afterward")
+        var badReply = pairReply
+        badReply[badReply.count - 1] ^= 1
+        precondition(probe.receive(badReply).writes.isEmpty && probe.phase == .pairing)
+        // This corrupt header claims a 1023-byte frame. The valid reply
+        // immediately after it must be recognized even across notifications.
+        precondition(probe.receive(Data([0x55, 0xFF, 0x07, 0x00])).writes.isEmpty)
+        precondition(probe.receive(Data(pairReply.prefix(8))).writes.isEmpty)
+        let wake = probe.receive(Data(pairReply.dropFirst(8)))
+        precondition(wake.writes.count == 2 && probe.phase == .wake)
+        precondition(wake.writes[1][9] == 0x53 && wake.writes[1][10] == 0x10)
+        precondition(probe.receive(pairReply).writes.isEmpty, "never send wake twice")
+        let wakeReply = DJINanoProtocol.frame(sequenceNumber: 0x8053, source: 0x1C,
+                                             destination: 0x02, flags: 0x80,
+                                             commandSet: 0x53, commandID: 0x10,
+                                             payload: Data([0xE0]))
+        probe.didWrite(wake.writes[0])
+        precondition(probe.receive(wakeReply).completion == nil, "Keepalive does not authorize a wake reply")
+        probe.didWrite(wake.writes[1])
+        let completed = probe.receive(wakeReply)
+        precondition(completed.completion == .handoff && probe.phase == .finished,
+                     "Unsupported wake still permits the usual R SDK connection")
+        precondition(completed.log?.contains("E0") == true)
+        precondition(probe.receive(wakeReply).writes.isEmpty)
+        precondition(probe.begin(pairingIdentifier: identifier).writes.isEmpty)
+        var approvalProbe = DJIActionWakeProbe()
+        let approvalStart = approvalProbe.begin(pairingIdentifier: identifier)
+        approvalProbe.didWrite(approvalStart.writes[1])
+        let approvalNeeded = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
+                                                   destination: 0x02, flags: 0xC0,
+                                                   commandSet: 0x07, commandID: 0x45,
+                                                   payload: Data([0, 2]))
+        precondition(approvalProbe.receive(approvalNeeded).writes.isEmpty && approvalProbe.phase == .approval)
+        let approved = DJINanoProtocol.frame(sequenceNumber: 0x6666, source: 0x07,
+                                             destination: 0x02, flags: 0x40,
+                                             commandSet: 0x07, commandID: 0x46, payload: Data([1]))
+        let approvedStep = approvalProbe.receive(approved)
+        precondition(approvedStep.writes.count == 3 && approvalProbe.phase == .wake)
+        precondition(approvedStep.writes[0][8] == 0xC0 && approvedStep.writes[0][10] == 0x46)
+        precondition(approvalProbe.finish("timeout").completion == .handoff)
+        precondition(approvalProbe.receive(approved).writes.isEmpty)
+        var denied = DJIActionWakeProbe()
+        let deniedStart = denied.begin(pairingIdentifier: identifier)
+        denied.didWrite(deniedStart.writes[1])
+        let deniedReply = DJINanoProtocol.frame(sequenceNumber: 0x8092, source: 0x07,
+                                               destination: 0x02, flags: 0xC0,
+                                               commandSet: 0x07, commandID: 0x45, payload: Data([1, 1]))
+        precondition(denied.receive(deniedReply).completion == .pairingRejected && denied.phase == .finished)
+
         var status = Data(repeating: 0, count: 60)
         status[57] = 0x28
         precondition(DJINanoProtocol.shootingModeByte(from: status) == 0x28)

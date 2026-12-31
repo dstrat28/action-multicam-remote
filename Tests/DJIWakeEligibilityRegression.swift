@@ -13,6 +13,8 @@ enum DJIWakeEligibilityRegression {
             precondition(camera.isSupportedByApp, "\(model.rawValue) should use the shared DJI R SDK profile")
             precondition(camera.behavior.usesDJIRSDKControl, "\(model.rawValue) should use DJI R SDK control")
             precondition(!camera.behavior.usesLegacyDJIControl, "\(model.rawValue) must not use legacy DJI command fallbacks")
+            precondition(camera.canTryExperimentalDJIActionWake == (model != .djiOsmo360))
+            precondition(!camera.canWakeFromSleep)
             precondition(!camera.supportsExperimentalDJISleepWake, "\(model.rawValue) must not expose the unsuccessful DJI wake experiment")
             precondition(camera.supportsDJIPhoneGPS, "\(model.rawValue) should expose opt-in phone GPS")
             precondition(!camera.canSelectForBatch, "\(model.rawValue) must not remain selectable while sleeping")
@@ -20,11 +22,24 @@ enum DJIWakeEligibilityRegression {
             precondition(camera.canConnectFromCurrentState, "\(model.rawValue) should be connectable while discovered")
 
             let connectedCamera = makeCamera(model: model, state: .connected)
+            precondition(!connectedCamera.canTryExperimentalDJIActionWake)
             precondition(connectedCamera.supportsBatchRecord, "\(model.rawValue) should expose recording control")
             precondition(connectedCamera.canSelectForBatch, "\(model.rawValue) should be selectable after R SDK connection")
         }
 
         let disconnectedAction5 = makeCamera(model: .djiOsmoAction5Pro, state: .disconnected)
+        precondition(disconnectedAction5.canTryExperimentalDJIActionWake)
+        var busy = disconnectedAction5
+        for state in [CameraRecordingState.starting, .recording] {
+            busy.recordingState = state
+            precondition(!busy.canTryExperimentalDJIActionWake)
+        }
+        for model in [CameraModel.djiOsmoNano, .djiOsmo360, .djiRSDKCamera, .djiOsmoAction3, .djiOsmoPocket3] {
+            precondition(!makeCamera(model: model, state: .disconnected).canTryExperimentalDJIActionWake)
+        }
+        var unpairedAction5 = disconnectedAction5
+        unpairedAction5.isPaired = false
+        precondition(!unpairedAction5.canTryExperimentalDJIActionWake)
         precondition(!disconnectedAction5.canSelectForBatch, "An ordinary disconnected DJI camera must not be selectable")
 
         var nano = makeCamera(model: .djiOsmoNano, state: .discovered)

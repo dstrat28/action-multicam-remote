@@ -860,6 +860,7 @@ struct DiagnosticsView: View {
             VStack(alignment: .leading, spacing: 14) {
                 CameraDiagnosticsView()
                 DJIStatusProbeView()
+                DJIActionWakeProbeView()
                 RecentResultsView()
                 EventLogView()
             }
@@ -964,6 +965,50 @@ private struct CameraDiagnosticsView: View {
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .acrInsetPanel()
+                }
+            }
+        }
+    }
+}
+
+private struct DJIActionWakeProbeView: View {
+    @Environment(CameraStore.self) private var store
+
+    var body: some View {
+        let cameras = store.cameras.filter {
+            $0.canTryExperimentalDJIActionWake || store.isTryingExperimentalActionWake($0)
+        }
+        if !store.isDemoMode && !cameras.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Experimental DJI Action Wake")
+                    .font(.headline)
+                Text("Try once on a paired sleeping Action 4, 5 Pro or 6. Accept MCAM on the camera if prompted. Normal controls remain unavailable until the R SDK confirms the camera is awake.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(cameras) { camera in
+                    HStack {
+                        Text(camera.displayName)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if store.isTryingExperimentalActionWake(camera) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Trying wake…")
+                                .font(.caption)
+                        } else if let reason = store.actionWakeUnavailableReason(for: camera) {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Try Wake") {
+                                store.tryExperimentalDJIActionWake(camera)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(10)
                     .acrInsetPanel()
                 }
             }
